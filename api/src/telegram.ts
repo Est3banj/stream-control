@@ -1,6 +1,5 @@
 /**
  * Port de functions/telegram.ts — defineSecret/defineString → process.env (vía config.ts).
- * Lógica del bot y verifyWebhook INTACTAS.
  */
 
 import admin from 'firebase-admin'; // default import: el namespace `import *` NO expone firestore/apps en ESM (runtime)
@@ -120,10 +119,14 @@ export async function sendMessage(chatId: string, text: string, extra: Record<st
 
 export function verifyWebhook(req: { headers: Record<string, string | string[] | undefined> }): boolean {
   const secret = WEBHOOK_SECRET();
-  if (!secret) return true;
+  if (!secret.trim()) return false;
 
-  const headerSecret = (req.headers as Record<string, string>)['x-telegram-bot-api-secret-token'];
-  return headerSecret === secret;
+  const headerSecret = req.headers['x-telegram-bot-api-secret-token'];
+  if (typeof headerSecret !== 'string') return false;
+
+  const expected = Buffer.from(secret);
+  const received = Buffer.from(headerSecret);
+  return expected.length === received.length && crypto.timingSafeEqual(expected, received);
 }
 
 // ============================================================

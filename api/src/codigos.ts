@@ -144,8 +144,6 @@ export async function validarToken(req: AuthedReq): Promise<unknown> {
   const proveedor = cuentaDoc.exists ? (cuentaDoc.data()!.proveedor as string) : '';
   const correoCuenta = cuentaDoc.exists ? (cuentaDoc.data()!.correoCuenta as string) : '';
 
-  const casosDisponibles = getCasosPorProveedor(proveedor).filter(c => c !== 'resetnet');
-
   return {
     valido: true,
     cuentaId: tokenData.cuentaId,
@@ -153,21 +151,33 @@ export async function validarToken(req: AuthedReq): Promise<unknown> {
     email: correoCuenta,
     perfiles: [tokenData.perfilNombre],
     expiraEn: tokenData.expiraEn,
-    casos: casosDisponibles,
+    casos: getCasosPublicos(proveedor),
   };
 }
 
 export async function consultarCodigo(req: AuthedReq): Promise<unknown> {
+  return consultarCodigoConToken(req);
+}
+
+export async function consultarCodigoInterno(req: AuthedReq): Promise<unknown> {
+  if (!req.auth) {
+    throw new APIError('unauthenticated', 'Debes iniciar sesión');
+  }
+  return consultarCodigoConToken(req, req.auth.uid);
+}
+
+async function consultarCodigoConToken(req: AuthedReq, vendedorId?: string): Promise<unknown> {
   const { token, caso } = dataOf(req);
 
-  if (!token || !caso) {
+  if (typeof token !== 'string' || !token || typeof caso !== 'string' || !caso) {
     throw new APIError(
       'invalid-argument',
       'Token y caso son requeridos'
     );
   }
 
-  const tokenDoc = await db.collection('tokens').doc(token as string).get();
+  const tokenRef = db.collection('tokens').doc(token);
+  const tokenDoc = await tokenRef.get();
   if (!tokenDoc.exists) {
     throw new APIError(
       'not-found',
@@ -176,6 +186,10 @@ export async function consultarCodigo(req: AuthedReq): Promise<unknown> {
   }
 
   const tokenData = tokenDoc.data()!;
+
+  if (vendedorId !== undefined && tokenData.vendedorId !== vendedorId) {
+    throw new APIError('permission-denied', 'No tienes permisos sobre este token');
+  }
 
   if (!tokenData.activo) {
     throw new APIError(
@@ -194,7 +208,6 @@ export async function consultarCodigo(req: AuthedReq): Promise<unknown> {
 
   // ── Rate-limit transaccional (AD-8): cuenta INTENTOS, antes del IMAP ──
   // Check + increment atómicos: sin ventana de carrera entre lectura y escritura.
-  const tokenRef = db.collection('tokens').doc(token as string);
   await db.runTransaction(async (transaction) => {
     const doc = await transaction.get(tokenRef);
     if (!doc.exists) {
@@ -242,8 +255,15 @@ export async function consultarCodigo(req: AuthedReq): Promise<unknown> {
 
   const cuentaData = cuentaDoc.data()!;
   const servicio = cuentaData.proveedor as string;
+  const casosDisponibles = vendedorId === undefined
+    ? getCasosPublicos(servicio)
+    : getCasosPorProveedor(servicio);
 
-  const result = await consultarCodigoIMAP(cuentaId, servicio, caso as string, {
+  if (!casosDisponibles.includes(caso)) {
+    throw new APIError('permission-denied', 'Caso no disponible para este token');
+  }
+
+  const result = await consultarCodigoIMAP(cuentaId, servicio, caso, {
     auth: 'Error de autenticación IMAP — verifica las credenciales de la cuenta',
   });
 
@@ -255,7 +275,7 @@ export async function consultarCodigo(req: AuthedReq): Promise<unknown> {
   }
 
   // Incrementar contador de usos solo en consultas exitosas (no transaccional)
-  await db.collection('tokens').doc(token as string).update({
+  await tokenRef.update({
     useCount: admin.firestore.FieldValue.increment(1),
   });
 
@@ -277,7 +297,11 @@ function getCasosPorProveedor(proveedor: string): string[] {
     'Universal+': ['univer1'],
     Max: ['accmax'],
   };
-  return map[proveedor] || [];
+  return Object.prototype.hasOwnProperty.call(map, proveedor) ? map[proveedor] : [];
+}
+
+function getCasosPublicos(proveedor: string): string[] {
+  return getCasosPorProveedor(proveedor).filter(caso => caso !== 'resetnet');
 }
 
 function getDefaultIMAPHost(proveedorIMAP: string): string {

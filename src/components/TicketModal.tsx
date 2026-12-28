@@ -256,6 +256,7 @@ export default function TicketModal({ cliente, onClose }: TicketModalProps) {
         const tokensSnap = await getDocs(
           query(
             collection(db, 'tokens'),
+            where('vendedorId', '==', uid),
             where('clienteNombre', '==', cliente.nombre),
             where('activo', '==', true),
           ),

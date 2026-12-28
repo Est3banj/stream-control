@@ -67,16 +67,19 @@ describe('telegramWebhook (raw)', () => {
   });
 
   it('200 OK aun si falla el procesamiento interno (Telegram no reintenta con error)', async () => {
+    process.env.TELEGRAM_WEBHOOK_SECRET = secret;
     // Sin TELEGRAM_TOKEN → sendMessage lanza TELEGRAM_TOKEN_NO_CONFIGURED
     const res = await request(app)
       .post('/api/telegramWebhook')
+      .set('x-telegram-bot-api-secret-token', secret)
       .send({ update_id: 1, message: { chat: { id: 4242 }, text: '/start', from: { id: 4242 } } });
 
     expect(res.status).toBe(200);
     expect(res.text).toBe('OK');
   });
 
-  it('sin TELEGRAM_WEBHOOK_SECRET configurado → permite cualquier POST', async () => {
+  it.each([undefined, '', '   '])('rechaza nuevos updates sin secret válido (%s)', async (config) => {
+    if (config !== undefined) process.env.TELEGRAM_WEBHOOK_SECRET = config;
     process.env.TELEGRAM_TOKEN = '123:tok';
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ ok: true }) })));
 
@@ -84,7 +87,8 @@ describe('telegramWebhook (raw)', () => {
       .post('/api/telegramWebhook')
       .send({ update_id: 1, message: { chat: { id: 1 }, text: '/ayuda', from: { id: 1 } } });
 
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(403);
+    expect(fetch).not.toHaveBeenCalled();
   });
 });
 

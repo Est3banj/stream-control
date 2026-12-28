@@ -161,6 +161,20 @@ describe('validarToken (auth none + rate-limit token 30/60s)', () => {
 });
 
 describe('consultarCodigo (auth none, rate-limit AD-8 transaccional)', () => {
+  it.each(['resetnet', 'wincode', 'desconocido'])('rechaza caso no ofrecido por el portal: %s', async (caso) => {
+    seedTokenValido();
+    seedCuenta();
+
+    const res = await request(app)
+      .post('/api/consultarCodigo')
+      .send({ data: { token: 'tok-1', caso } });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe('permission-denied');
+    expect(imapMocks.buscarCodigoVerificacion).not.toHaveBeenCalled();
+    expect(backend.getData('tokens', 'tok-1')?.useCount).toBe(0);
+  });
+
   it('exitoso → encontrado y useCount incrementado', async () => {
     seedTokenValido();
     seedCuenta();
@@ -263,6 +277,27 @@ describe('consultarCodigo (auth none, rate-limit AD-8 transaccional)', () => {
   it('faltan token o caso → 400', async () => {
     const res = await request(app).post('/api/consultarCodigo').send({ data: { token: 'tok-1' } });
     expect(res.status).toBe(400);
+  });
+});
+
+describe('consultarCodigoInterno (bearer)', () => {
+  it('reserva resetnet al vendedor del token', async () => {
+    seedTokenValido();
+    seedCuenta();
+    backend.seed('cuentas_secretos', 'c1', { correo: 'imap@example.com', contrasena: 'x' });
+    backend.auth.setToken('tk-otro', { uid: 'uid-otro' });
+    const post = () => request(app)
+      .post('/api/consultarCodigoInterno')
+      .send({ data: { token: 'tok-1', caso: 'resetnet' } });
+
+    expect((await post()).status).toBe(401);
+    expect((await post().set('Authorization', 'Bearer tk-otro')).status).toBe(403);
+    expect(imapMocks.buscarCodigoVerificacion).not.toHaveBeenCalled();
+
+    const res = await post().set('Authorization', `Bearer ${TK}`);
+    expect(res.status).toBe(200);
+    expect(res.body.result.encontrado).toBe(true);
+    expect(imapMocks.buscarCodigoVerificacion).toHaveBeenCalledWith(expect.any(Object), 'Netflix', 'resetnet');
   });
 });
 

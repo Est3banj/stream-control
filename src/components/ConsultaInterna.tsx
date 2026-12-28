@@ -41,7 +41,7 @@ export default function ConsultaInterna({ clienteNombre, proveedor, correoCuenta
     setNotFound(false);
 
     try {
-      const data = await callFunction<{ token: string; caso: string }, Record<string, unknown>>('consultarCodigo', { token: tokenId, caso: selectedCaso });
+      const data = await callFunction<{ token: string; caso: string }, Record<string, unknown>>('consultarCodigoInterno', { token: tokenId, caso: selectedCaso });
 
       if (data.encontrado) {
         setCodeResult({

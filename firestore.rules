@@ -53,7 +53,9 @@ service cloud.firestore {
           request.resource.data.rol == 'usuario' &&
           request.resource.data.estado == 'activo' &&
           request.resource.data.nombre is string &&
-          request.resource.data.correo is string
+          request.resource.data.correo is string &&
+          request.resource.data.get('emailVerified', false) == false &&
+          !request.resource.data.keys().hasAny(['verificadoEn'])
         )
       );
       
@@ -311,9 +313,13 @@ service cloud.firestore {
         )
       );
 
+      // Solo admin puede transferir la propiedad de una cuenta.
       allow update: if isAuthenticated() && (
         isAdmin() ||
-        resource.data.propietarioId == getUserId()
+        (
+          resource.data.propietarioId == getUserId() &&
+          request.resource.data.propietarioId == resource.data.propietarioId
+        )
       );
 
       allow delete: if isAdmin();
@@ -342,8 +348,8 @@ service cloud.firestore {
     // COLECCIÓN: tokens
     // ============================================
     match /tokens/{tokenId} {
-      // Lectura pública: cualquiera puede leer un token (para validarlo)
-      allow read: if true;
+      // El portal público valida por API; el vendedor solo lee sus propios tokens.
+      allow read: if isAuthenticated() && resource.data.vendedorId == getUserId();
       // Mutaciones solo por Cloud Functions (Admin SDK)
       allow write: if false;
     }

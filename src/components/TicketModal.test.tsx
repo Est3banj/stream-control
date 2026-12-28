@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import { where } from 'firebase/firestore';
 import TicketModal from './TicketModal';
 
 // Mocks
@@ -187,6 +188,7 @@ describe('TicketModal — Customer Delivery Ticket', () => {
     // Check Token link
     expect(screen.getByText(/Portal de consulta de códigos/i)).toBeTruthy();
     expect(screen.getByText(/abc-xyz-token/)).toBeTruthy();
+    expect(where).toHaveBeenCalledWith('vendedorId', '==', mockUser.uid);
 
     // Copy to clipboard
     const copyBtn = screen.getByRole('button', { name: /copiar ticket/i });
