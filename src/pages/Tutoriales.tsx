@@ -15,6 +15,7 @@ import {
   Sparkles,
   Layers,
   BookOpen,
+  type LucideIcon,
 } from 'lucide-react';
 import { TUTORIALES, type Tutorial } from '../data/tutoriales';
 import VideoTutorialModal from '../components/VideoTutorialModal';
@@ -29,7 +30,7 @@ const TABS: FiltroTab[] = [
   'Telegram',
 ];
 
-const ICON_MAP: Record<string, React.ComponentType<{ size?: number; className?: string }>> = {
+const ICON_MAP: Record<string, LucideIcon> = {
   DollarSign,
   Users,
   CreditCard,

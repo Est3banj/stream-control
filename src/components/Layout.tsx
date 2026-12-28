@@ -17,6 +17,7 @@ import {
   CreditCard,
   Key,
   GraduationCap,
+  type LucideIcon,
 } from 'lucide-react';
 import TopBar from './TopBar';
 import PWAInstallButton from './PWAInstallButton';
@@ -73,7 +74,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener('resize', handleResize);
   }, []);
 
-  const navItems: { to: string; icon: React.ComponentType<{ size?: number; className?: string }>; label: string }[] =
+  const navItems: { to: string; icon: LucideIcon; label: string }[] =
     user?.rol === 'admin'
       ? [
           { to: '/', icon: LayoutDashboard, label: 'Panel Ejecutivo' },
