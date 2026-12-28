@@ -1,8 +1,5 @@
 /**
  * FN_REGISTRY: whitelist explícita de rutas POST /api/{fn} (AD-1).
- * 17 rutas: 10 bearer (8 endpoints + 2 triggers post-write), 5 none, 1 admin, 1 cron.
- * (Corrección fresh-eyes: el task decía "9 bearer [incluye los 2 triggers]" — 8 endpoints
- *  + 2 triggers = 10; 17 = 10 + 5 none + 1 admin + 1 cron.)
  */
 
 import type { Request, Response } from 'express';
@@ -38,11 +35,10 @@ const MSG_DIRECTO = 'Demasiadas consultas. Esperá un momento antes de intentar 
 const MSG_VALIDAR = 'Demasiadas consultas. Intenta de nuevo en unos minutos.';
 const MSG_RECUPERACION = 'Esperá un minuto antes de solicitar otro correo de recuperación';
 const MSG_VERIFICACION = 'Esperá un minuto antes de reenviar el correo de verificación';
-const MSG_OTP = 'Esperá un minuto antes de solicitar otro código OTP';
 const MSG_PASSWORD_RESETEADO = 'Esperá un momento antes de solicitar otra notificación';
 
 export const FN_REGISTRY: Record<string, RouteDef> = {
-  // ── 10 bearer ──
+  // ── Bearer ──
   generarToken: { auth: 'bearer', handler: codigos.generarToken },
   guardarCredenciales: { auth: 'bearer', handler: codigos.guardarCredenciales },
   toggleToken: { auth: 'bearer', handler: codigos.toggleToken },
@@ -54,6 +50,7 @@ export const FN_REGISTRY: Record<string, RouteDef> = {
       { scope: 'cuenta', key: (req) => String(dataOf(req).cuentaId ?? ''), max: 5, windowMs: 60_000, message: MSG_DIRECTO },
     ],
   },
+  consultarCodigoInterno: { auth: 'bearer', handler: codigos.consultarCodigoInterno },
   generarTokenSubdistribuidor: { auth: 'bearer', handler: codigos.generarTokenSubdistribuidor },
   obtenerCredencialesCuenta: { auth: 'bearer', handler: codigos.obtenerCredencialesCuenta },
   desasignarPerfil: { auth: 'bearer', handler: handlers.desasignarPerfil },
@@ -102,18 +99,10 @@ export const FN_REGISTRY: Record<string, RouteDef> = {
     auth: 'none',
     handler: emailVerification.verificarEmailToken,
   },
-  enviarCodigoOTP: {
-    auth: 'none',
-    handler: otpVerification.enviarCodigoOTP,
-    rateLimits: [
-      { scope: 'email', key: (req) => sha256(String(dataOf(req).email ?? '').trim().toLowerCase()), max: 1, windowMs: 60_000, message: MSG_OTP },
-    ],
-  },
-  verificarCodigoOTP: {
-    auth: 'none',
-    handler: otpVerification.verificarCodigoOTP,
-  },
   telegramWebhook: { auth: 'none', raw: true, handler: handlers.telegramWebhook },
+
+  enviarCodigoOTP: { auth: 'bearer', handler: otpVerification.enviarCodigoOTP },
+  verificarCodigoOTP: { auth: 'bearer', handler: otpVerification.verificarCodigoOTP },
 
   // ── 4 admin ──
   listarVerificados: { auth: 'admin', handler: handlers.listarVerificados },

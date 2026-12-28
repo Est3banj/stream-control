@@ -3,30 +3,46 @@ import type { AuthedReq } from './registry.js';
 import { APIError } from './errors.js';
 import { getDb, getAdmin } from './firebase.js';
 import { sendOtpEmail } from './email.js';
+import { checkAndIncrement } from './rateLimit.js';
 
-const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutos
+const OTP_TTL_MS = 10 * 60 * 1000;
 const MAX_INTENTOS = 5;
+
+const normalizeEmail = (email: unknown): string => typeof email === 'string' ? email.trim().toLowerCase() : '';
+const hash = (value: string): string => crypto.createHash('sha256').update(value).digest('hex');
+const inactiveCode = () => new APIError('not-found', 'No hay un código activo para este correo o ya expiró');
+
+async function requireEmailOwner(uid: string | undefined, email: string): Promise<string> {
+  if (!uid) throw new APIError('unauthenticated', 'Iniciá sesión para verificar tu correo');
+  const user = await getAdmin().auth().getUser(uid).catch((error: unknown) => {
+    if ((error as { code?: string })?.code === 'auth/user-not-found') return null;
+    throw error;
+  });
+  if (!user || user.disabled || normalizeEmail(user.email) !== email) {
+    throw new APIError('permission-denied', 'El correo no corresponde a la cuenta de la sesión');
+  }
+  return uid;
+}
 
 export async function enviarCodigoOTP(req: AuthedReq): Promise<unknown> {
   const data = (req.data ?? {}) as Record<string, unknown>;
-  const email = String(data.email ?? '').trim().toLowerCase();
+  const email = normalizeEmail(data.email);
   const nombre = String(data.nombre ?? '').trim() || 'Usuario';
 
-  if (!email || !email.includes('@')) {
+  if (!email.includes('@')) {
     throw new APIError('invalid-argument', 'Correo electrónico inválido');
   }
 
-  const db = getDb();
-  const emailHash = crypto.createHash('sha256').update(email).digest('hex');
+  const uid = await requireEmailOwner(req.auth?.uid, email);
+  const emailHash = hash(email);
+  await checkAndIncrement('otp-email', emailHash, 1, 60_000, 'Esperá un minuto antes de solicitar otro código OTP');
   const otp = crypto.randomInt(100000, 1000000).toString();
-  const otpHash = crypto.createHash('sha256').update(otp).digest('hex');
   const now = Date.now();
-
-  const otpRef = db.collection('otpsVerificacion').doc(emailHash);
-  await otpRef.set({
+  await getDb().collection('otpsVerificacion').doc(emailHash).set({
+    uid,
     email,
     nombre,
-    otpHash,
+    otpHash: hash(otp),
     expira: now + OTP_TTL_MS,
     intentos: 0,
     maxIntentos: MAX_INTENTOS,
@@ -34,138 +50,73 @@ export async function enviarCodigoOTP(req: AuthedReq): Promise<unknown> {
   });
 
   await sendOtpEmail(email, nombre, otp);
-
   return { success: true, message: 'Código de verificación enviado' };
 }
 
 export async function verificarCodigoOTP(req: AuthedReq): Promise<unknown> {
   const data = (req.data ?? {}) as Record<string, unknown>;
-  const email = String(data.email ?? '').trim().toLowerCase();
+  const email = normalizeEmail(data.email);
   const codigo = String(data.codigo ?? '').trim();
 
-  if (!email || !codigo || codigo.length !== 6) {
+  if (!email.includes('@') || !/^\d{6}$/.test(codigo)) {
     throw new APIError('invalid-argument', 'Email y código de 6 dígitos son requeridos');
   }
 
+  const uid = await requireEmailOwner(req.auth?.uid, email);
   const db = getDb();
-  const emailHash = crypto.createHash('sha256').update(email).digest('hex');
-  const otpRef = db.collection('otpsVerificacion').doc(emailHash);
+  const otpRef = db.collection('otpsVerificacion').doc(hash(email));
+  const userRef = db.collection('usuarios').doc(uid);
+  const inputHash = hash(codigo);
 
-  const otpDoc = await otpRef.get();
-  if (!otpDoc.exists) {
-    throw new APIError('not-found', 'No hay un código activo para este correo o ya expiró');
-  }
+  // Return expected errors so Firestore commits the attempt or deletion before responding.
+  const error = await db.runTransaction(async (tx) => {
+    const challenge = (await tx.get(otpRef)).data();
+    if (!challenge) return inactiveCode();
 
-  const otpData = otpDoc.data()!;
-  const now = Date.now();
+    // Old challenges have no account binding. A resend replaces them safely.
+    if (challenge.uid !== uid || challenge.email !== email) return inactiveCode();
 
-  if (now > otpData.expira) {
-    await otpRef.delete();
-    throw new APIError('deadline-exceeded', 'El código ha expirado. Solicitá uno nuevo.');
-  }
-
-  if (otpData.intentos >= otpData.maxIntentos) {
-    await otpRef.delete();
-    throw new APIError('resource-exhausted', 'Superaste el límite de intentos. Solicitá un nuevo código.');
-  }
-
-  const inputHash = crypto.createHash('sha256').update(codigo).digest('hex');
-  if (inputHash !== otpData.otpHash) {
-    const nuevosIntentos = (otpData.intentos || 0) + 1;
-    if (nuevosIntentos >= otpData.maxIntentos) {
-      await otpRef.delete();
-      throw new APIError('resource-exhausted', 'Código incorrecto. Superaste el límite de intentos.');
-    } else {
-      await otpRef.update({ intentos: nuevosIntentos });
-      const restantes = otpData.maxIntentos - nuevosIntentos;
-      throw new APIError('invalid-argument', `Código incorrecto. Te quedan ${restantes} intento${restantes === 1 ? '' : 's'}.`);
+    const now = Date.now();
+    if (!Number.isFinite(challenge.expira) || now >= challenge.expira) {
+      tx.delete(otpRef);
+      return new APIError('deadline-exceeded', 'El código ha expirado. Solicitá uno nuevo.');
     }
-  }
 
-  // Código válido -> localizar y actualizar usuario
-  let uid: string | undefined = req.auth?.uid;
-
-  if (!uid && typeof data.uid === 'string' && data.uid.trim()) {
-    uid = data.uid.trim();
-  }
-
-  // 1. Buscar en Firestore por `correo` (lowercase)
-  if (!uid) {
-    const userSnap = await db.collection('usuarios').where('correo', '==', email).limit(1).get();
-    if (!userSnap.empty) {
-      uid = userSnap.docs[0].id;
+    if (!Number.isInteger(challenge.intentos) || challenge.intentos < 0 ||
+        challenge.intentos >= MAX_INTENTOS || challenge.maxIntentos !== MAX_INTENTOS) {
+      tx.delete(otpRef);
+      return new APIError('resource-exhausted', 'Superaste el límite de intentos. Solicitá un nuevo código.');
     }
-  }
 
-  // 2. Buscar en Firestore por `email` (lowercase)
-  if (!uid) {
-    const userSnapEmail = await db.collection('usuarios').where('email', '==', email).limit(1).get();
-    if (!userSnapEmail.empty) {
-      uid = userSnapEmail.docs[0].id;
-    }
-  }
-
-  // 3. Buscar en Firestore con el email original si difiere
-  const rawEmail = String(data.email ?? '').trim();
-  if (!uid && rawEmail && rawEmail !== email) {
-    const snapCorreoRaw = await db.collection('usuarios').where('correo', '==', rawEmail).limit(1).get();
-    if (!snapCorreoRaw.empty) {
-      uid = snapCorreoRaw.docs[0].id;
-    } else {
-      const snapEmailRaw = await db.collection('usuarios').where('email', '==', rawEmail).limit(1).get();
-      if (!snapEmailRaw.empty) {
-        uid = snapEmailRaw.docs[0].id;
+    if (inputHash !== challenge.otpHash) {
+      const intentos = challenge.intentos + 1;
+      const restantes = MAX_INTENTOS - intentos;
+      if (restantes === 0) {
+        tx.delete(otpRef);
+        return new APIError('resource-exhausted', 'Código incorrecto. Superaste el límite de intentos.');
       }
+      tx.update(otpRef, { intentos });
+      return new APIError('invalid-argument', `Código incorrecto. Te quedan ${restantes} intento${restantes === 1 ? '' : 's'}.`);
     }
-  }
 
-  // 4. Fallback Firebase Admin Auth SDK getUserByEmail
-  if (!uid) {
-    try {
-      const admin = getAdmin();
-      const userRecord = await admin.auth().getUserByEmail(email);
-      if (userRecord?.uid) {
-        uid = userRecord.uid;
-      }
-    } catch {
-      // ignore
+    const profile = (await tx.get(userRef)).data();
+    if (!profile || (normalizeEmail(profile.correo) || normalizeEmail(profile.email)) !== email) {
+      return new APIError('failed-precondition', 'El correo del perfil no coincide con la cuenta de la sesión');
     }
-  }
 
-  if (!uid && rawEmail && rawEmail !== email) {
-    try {
-      const admin = getAdmin();
-      const userRecord = await admin.auth().getUserByEmail(rawEmail);
-      if (userRecord?.uid) {
-        uid = userRecord.uid;
-      }
-    } catch {
-      // ignore
-    }
-  }
+    tx.update(userRef, { emailVerified: true, verificadoEn: now });
+    tx.delete(otpRef);
+    return null;
+  });
+  if (error) throw error;
 
-  if (!uid) {
-    console.error('❌ No se encontró usuario en Firestore ni Auth para el correo:', email);
-    throw new APIError('not-found', 'No se encontró la cuenta de usuario asociada a este correo');
-  }
-
-  // Actualizar documento en Firestore de forma atómica y segura con merge
-  await db.collection('usuarios').doc(uid).set({
-    emailVerified: true,
-    verificadoEn: now,
-    correo: email,
-    email: email,
-  }, { merge: true });
-
-  // Actualizar Firebase Auth Admin SDK (best effort)
+  // Auth does not participate in Firestore transactions. Recheck the address before syncing.
   try {
-    const admin = getAdmin();
-    await admin.auth().updateUser(uid, { emailVerified: true });
+    await requireEmailOwner(uid, email);
+    await getAdmin().auth().updateUser(uid, { emailVerified: true });
   } catch (authErr) {
     console.warn('⚠️ Admin Auth updateUser notice (Firestore updated successfully):', authErr);
   }
-
-  await otpRef.delete();
 
   return { success: true, message: 'Email verificado con éxito' };
 }

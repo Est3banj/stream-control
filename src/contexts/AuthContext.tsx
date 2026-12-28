@@ -236,8 +236,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const verificarCodigo = async (codigo: string, overrideEmail?: string): Promise<void> => {
     const email = (overrideEmail || auth.currentUser?.email || user?.correo || (user as unknown as { email?: string })?.email || '').trim().toLowerCase();
     if (!email) throw new Error('No hay correo asociado a la sesión');
-    const uid = auth.currentUser?.uid || user?.uid;
-    await callFunction('verificarCodigoOTP', { email, codigo, uid });
+    await callFunction('verificarCodigoOTP', { email, codigo });
 
     // Recargar Firebase Auth y refrescar claims
     try {
