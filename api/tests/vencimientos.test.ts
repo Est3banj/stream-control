@@ -30,12 +30,14 @@ const VENCIDO = iso(new Date(hoy.getTime() - 5 * DAY));
 
 beforeEach(() => {
   backend.reset();
-  delete process.env.TELEGRAM_TOKEN;
+  vi.stubEnv('TELEGRAM_TOKEN', undefined);
   vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, text: async () => 'ok', json: async () => ({ ok: true }) })));
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
 });
 
 describe('generarNotificacionesVencimientos', () => {
@@ -51,12 +53,16 @@ describe('generarNotificacionesVencimientos', () => {
     // La notif de hoy ya existe → no debe duplicarse
     backend.seed('notificaciones', `uid-1_cl-1_${HOY}`, { clienteId: 'cl-1' });
     backend.seed('notificaciones', `mora_cl-2_${HOY}`, { clienteId: 'cl-2' });
+    backend.seed('clientes', 'cl-2', { propietarioId: 'uid-1', saldoPendiente: 100 });
+    backend.seed('vinculaciones', 'v-1', { uid: 'uid-1', telegramChatId: 4242 });
+    vi.stubEnv('TELEGRAM_TOKEN', '123:tok');
 
     const res = await generarNotificacionesVencimientos();
 
     // La de cl-1 NO se crea (existe), mora de cl-2 NO se crea (existe) → 0 creadas
     expect(res.notificacionesCreadas).toBe(0);
     expect(backend.getData('notificaciones', `uid-1_cl-1_${HOY}`)).toBeDefined();
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it('crea notifs de vencimiento, mora, suscripción y cuenta; auto-expira suscripción vencida', async () => {
@@ -98,18 +104,87 @@ describe('generarNotificacionesVencimientos', () => {
     backend.seed('usuarios', 'u-admin', { rol: 'admin' });
     backend.seed('vinculaciones', 'v-admin', { uid: 'u-admin', telegramChatId: 9999 });
 
-    process.env.TELEGRAM_TOKEN = '123:tok';
-    const res = await generarNotificacionesVencimientos();
+    vi.stubEnv('TELEGRAM_TOKEN', '123:tok');
+    const send = vi.mocked(fetch);
+    for (let i = 0; i < 4; i++) {
+      send.mockResolvedValueOnce(new Response('unavailable', { status: 503 }));
+    }
+    const primera = await generarNotificacionesVencimientos();
 
-    expect(res.notificacionesCreadas).toBe(3); // cliente + suscripción + cuenta
+    expect(primera).toMatchObject({
+      notificacionesCreadas: 3, telegramEnviados: 0, morasNotificadas: 0, autoExpiradas: 1,
+    });
+    const id = `uid-2_cl-nuevo_${HOY}`;
+    expect(backend.getData('notificaciones', id)?.entregaTelegram).toEqual({ estado: 'pendiente' });
+    await backend.firestore.db.collection('notificaciones').doc(id).update({ leida: true });
+
+    const res = await generarNotificacionesVencimientos();
+    expect(res.notificacionesCreadas).toBe(0);
     expect(res.telegramEnviados).toBe(3);
     expect(res.morasNotificadas).toBe(1);
-    expect(res.autoExpiradas).toBe(1);
-    expect(backend.getData('notificaciones', `uid-2_cl-nuevo_${HOY}`)).toBeDefined();
+    expect(backend.getData('notificaciones', id)).toMatchObject({
+      leida: true, entregaTelegram: { estado: 'enviada' },
+    });
     expect(backend.getData('notificaciones', `mora_cl-mora_${HOY}`)).toBeDefined();
     expect(backend.getData('notificaciones', `sub_s-act_${HOY}`)).toBeDefined();
     expect(backend.getData('notificaciones', `cuenta_cu-1_${HOY}`)).toBeDefined();
     expect(backend.getData('suscripciones', 's-exp')?.estado).toBe('expirada');
+    await generarNotificacionesVencimientos();
+    expect(send).toHaveBeenCalledTimes(8);
+  });
+
+  it('confirma el documento antes del envío y excluye otro cron concurrente', async () => {
+    vi.stubEnv('TELEGRAM_TOKEN', '123:tok');
+    backend.seed('clientes', 'cl-1', { propietarioId: 'uid-1', fechaVencimiento: MANANA });
+    backend.seed('vinculaciones', 'v-1', { uid: 'uid-1', telegramChatId: 4242 });
+    const id = `uid-1_cl-1_${HOY}`;
+    vi.mocked(fetch).mockImplementationOnce(async () => {
+      expect(backend.getData('notificaciones', id)?.entregaTelegram).toMatchObject({
+        estado: 'pendiente', token: expect.any(String),
+      });
+      const concurrente = await generarNotificacionesVencimientos();
+      expect(concurrente).toMatchObject({ notificacionesCreadas: 0, telegramEnviados: 0 });
+      return new Response('{"ok":true}');
+    });
+    expect(await generarNotificacionesVencimientos()).toMatchObject({ telegramEnviados: 1 });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('recupera una reserva vencida sin reemplazar la notificación', async () => {
+    vi.stubEnv('TELEGRAM_TOKEN', '123:tok');
+    backend.seed('clientes', 'cl-1', { propietarioId: 'uid-1', fechaVencimiento: MANANA });
+    backend.seed('vinculaciones', 'v-1', { uid: 'uid-1', telegramChatId: 4242 });
+    const id = `uid-1_cl-1_${HOY}`;
+    backend.seed('notificaciones', id, {
+      leida: true,
+      entregaTelegram: { estado: 'pendiente', token: 'interrumpida', reservadaHasta: Date.now() - 1 },
+    });
+    expect(await generarNotificacionesVencimientos()).toMatchObject({
+      notificacionesCreadas: 0, telegramEnviados: 1,
+    });
+    expect(backend.getData('notificaciones', id)).toEqual({
+      leida: true, entregaTelegram: { estado: 'enviada' },
+    });
+  });
+
+  it('no envía si falla la reserva y no reenvía de inmediato si falla la confirmación', async () => {
+    vi.stubEnv('TELEGRAM_TOKEN', '123:tok');
+    backend.seed('clientes', 'cl-1', { propietarioId: 'uid-1', fechaVencimiento: MANANA });
+    backend.seed('vinculaciones', 'v-1', { uid: 'uid-1', telegramChatId: 4242 });
+    const transaccion = vi.spyOn(backend.firestore.db, 'runTransaction');
+    transaccion.mockRejectedValueOnce(new Error('Reserva no guardada'));
+    await expect(generarNotificacionesVencimientos()).rejects.toThrow('Reserva no guardada');
+    expect(fetch).not.toHaveBeenCalled();
+
+    vi.mocked(fetch).mockImplementationOnce(async () => {
+      transaccion.mockRejectedValueOnce(new Error('Confirmación no guardada'));
+      return new Response('{"ok":true}');
+    });
+    await expect(generarNotificacionesVencimientos()).rejects.toThrow('Confirmación no guardada');
+    expect(await generarNotificacionesVencimientos()).toMatchObject({
+      notificacionesCreadas: 0, telegramEnviados: 0,
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it('cuentas expiradas o sin fechaVencimiento quedan fuera', async () => {

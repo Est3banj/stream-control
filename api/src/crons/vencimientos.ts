@@ -1,12 +1,8 @@
 /**
- * Cron de vencimientos (AD-2): módulo compartido entre GH Actions (scripts/cron-vencimientos.ts)
- * y la ruta HTTP si hiciera falta. Port EXACTO del cuerpo de generarNotificacionesVencimientos
- * (functions/index.ts:90-358), mismo orden de queries y mismos ids de notificación.
- *
- * Se ejecuta desde GitHub Actions con FIREBASE_SERVICE_ACCOUNT + TELEGRAM_TOKEN.
- * NO puede usar la ruta HTTP: supera el límite de runtime de Vercel Hobby.
+ * Cron de vencimientos ejecutado por GitHub Actions, con los IDs diarios históricos.
  */
 
+import { randomUUID } from 'node:crypto';
 import admin from 'firebase-admin'; // default import: el namespace `import *` NO expone firestore/apps en ESM (runtime)
 import { APP_URL } from '../config.js';
 import { limpiarPerfilesVencidos } from '../desasignar.js';
@@ -14,6 +10,52 @@ import { getDb } from '../firebase.js';
 import * as telegram from '../telegram.js';
 
 const db = getDb();
+// Mayor que el timeout de 60 minutos del job, menor que el intervalo entre ejecuciones.
+const CLAIM_MS = 65 * 60 * 1000;
+
+async function registrarYEnviar(
+  id: string,
+  notificacion: admin.firestore.DocumentData,
+  enviar: () => Promise<boolean>
+): Promise<{ creada: boolean; enviada: boolean }> {
+  const ref = db.collection('notificaciones').doc(id);
+  const token = randomUUID();
+  const claim = await db.runTransaction(async tx => {
+    const doc = await tx.get(ref);
+    const entrega = doc.data()?.entregaTelegram;
+    // Los documentos legacy no registran el resultado del envío. No reenviarlos.
+    const ahora = Date.now();
+    if (doc.exists && (!entrega || entrega.estado === 'enviada' || entrega.reservadaHasta > ahora)) {
+      return null;
+    }
+
+    const entregaTelegram = { estado: 'pendiente', token, reservadaHasta: ahora + CLAIM_MS };
+    if (doc.exists) {
+      tx.update(ref, { entregaTelegram });
+    } else {
+      tx.set(ref, { ...notificacion, entregaTelegram });
+    }
+    return { creada: !doc.exists };
+  });
+  if (!claim) return { creada: false, enviada: false };
+
+  let enviada = false;
+  try {
+    enviada = await enviar();
+  } catch (err) {
+    console.error(`Error enviando Telegram para ${id}:`, err);
+  }
+
+  // Nunca ejecutar el envío externo dentro de la transacción: Firestore puede repetirla.
+  await db.runTransaction(async tx => {
+    const doc = await tx.get(ref);
+    if (doc.data()?.entregaTelegram?.token !== token) return;
+    tx.update(ref, {
+      entregaTelegram: { estado: enviada ? 'enviada' : 'pendiente' },
+    });
+  });
+  return { creada: claim.creada, enviada };
+}
 
 export interface ResultadoVencimientos {
   notificacionesCreadas: number;
@@ -52,9 +94,6 @@ export async function generarNotificacionesVencimientos(): Promise<ResultadoVenc
   let notificacionesCreadas = 0;
   let telegramEnviados = 0;
   let morasNotificadas = 0;
-  let batch = db.batch();
-  let batchCount = 0;
-  const MAX_BATCH_SIZE = 500;
 
   // Procesar vencimientos
   for (const clienteDoc of vencimientoSnapshot.docs) {
@@ -71,50 +110,33 @@ export async function generarNotificacionesVencimientos(): Promise<ResultadoVenc
         const hoyStr = hoy.toISOString().split('T')[0];
         const notificacionId = `${cliente.propietarioId}_${clienteDoc.id}_${hoyStr}`;
 
-        const notifRef = db.collection('notificaciones').doc(notificacionId);
-        const notifDoc = await notifRef.get();
-
-        if (!notifDoc.exists) {
-          const notificacion = {
-            clienteId: clienteDoc.id,
-            nombreCliente: cliente.nombre || '',
-            plataforma: cliente.plataforma || '',
-            diasRestantes,
-            fechaVencimiento: cliente.fechaVencimiento,
-            propietarioId: cliente.propietarioId,
-            usuarioEmail: cliente.usuarioEmail || '',
-            fechaGenerada: admin.firestore.FieldValue.serverTimestamp(),
-            leida: false,
-          };
-
-          batch.set(notifRef, notificacion);
-          batchCount++;
-          notificacionesCreadas++;
-
-          try {
-            const enviado = await telegram.enviarNotificacionVencimiento(
-              {
-                ...notificacion,
-                telefono: cliente.telefono || '',
-                correo: cliente.correo || '',
-                perfilAsignado: cliente.perfilAsignado || '',
-                pantallas: cliente.pantallas || 1,
-                saldoPendiente: Number(cliente.saldoPendiente) || 0,
-                esMayorista: Boolean(cliente.esMayorista),
-              },
-              { appUrl: APP_URL() }
-            );
-            if (enviado) telegramEnviados++;
-          } catch (err) {
-            console.error(`Error enviando Telegram para ${cliente.nombre}:`, err);
-          }
-
-          if (batchCount >= MAX_BATCH_SIZE) {
-            await batch.commit();
-            batch = db.batch();
-            batchCount = 0;
-          }
-        }
+        const notificacion = {
+          clienteId: clienteDoc.id,
+          nombreCliente: cliente.nombre || '',
+          plataforma: cliente.plataforma || '',
+          diasRestantes,
+          fechaVencimiento: cliente.fechaVencimiento,
+          propietarioId: cliente.propietarioId,
+          usuarioEmail: cliente.usuarioEmail || '',
+          fechaGenerada: admin.firestore.FieldValue.serverTimestamp(),
+          leida: false,
+        };
+        const { creada, enviada } = await registrarYEnviar(notificacionId, notificacion, () =>
+          telegram.enviarNotificacionVencimiento(
+            {
+              ...notificacion,
+              telefono: cliente.telefono || '',
+              correo: cliente.correo || '',
+              perfilAsignado: cliente.perfilAsignado || '',
+              pantallas: cliente.pantallas || 1,
+              saldoPendiente: Number(cliente.saldoPendiente) || 0,
+              esMayorista: Boolean(cliente.esMayorista),
+            },
+            { appUrl: APP_URL() }
+          )
+        );
+        if (creada) notificacionesCreadas++;
+        if (enviada) telegramEnviados++;
       }
     }
   }
@@ -126,36 +148,15 @@ export async function generarNotificacionesVencimientos(): Promise<ResultadoVenc
     if (cliente.saldoPendiente > 0) {
       const hoyStr = hoy.toISOString().split('T')[0];
       const notifId = `mora_${clienteDoc.id}_${hoyStr}`;
-      const notifRef = db.collection('notificaciones').doc(notifId);
-      const notifDoc = await notifRef.get();
-
-      if (!notifDoc.exists) {
-        batch.set(notifRef, {
-          clienteId: clienteDoc.id,
-          nombreCliente: cliente.nombre || '',
-          tipo: 'mora',
-          saldoPendiente: cliente.saldoPendiente,
-          propietarioId: cliente.propietarioId,
-          fechaGenerada: admin.firestore.FieldValue.serverTimestamp(),
-        });
-        batchCount++;
-
-        try {
-          const enviado = await telegram.enviarNotificacionMora(
-            { id: clienteDoc.id, ...cliente },
-            { appUrl: APP_URL() }
-          );
-          if (enviado) morasNotificadas++;
-        } catch (err) {
-          console.error(`Error enviando mora Telegram para ${cliente.nombre}:`, err);
-        }
-
-        if (batchCount >= MAX_BATCH_SIZE) {
-          await batch.commit();
-          batch = db.batch();
-          batchCount = 0;
-        }
-      }
+      const { enviada } = await registrarYEnviar(notifId, {
+        clienteId: clienteDoc.id,
+        nombreCliente: cliente.nombre || '',
+        tipo: 'mora',
+        saldoPendiente: cliente.saldoPendiente,
+        propietarioId: cliente.propietarioId,
+        fechaGenerada: admin.firestore.FieldValue.serverTimestamp(),
+      }, () => telegram.enviarNotificacionMora({ id: clienteDoc.id, ...cliente }, { appUrl: APP_URL() }));
+      if (enviada) morasNotificadas++;
     }
   }
 
@@ -183,44 +184,28 @@ export async function generarNotificacionesVencimientos(): Promise<ResultadoVenc
       const hoyStr = hoy.toISOString().split('T')[0];
       const notifId = `sub_${susDoc.id}_${hoyStr}`;
 
-      const notifRef = db.collection('notificaciones').doc(notifId);
-      const notifDoc = await notifRef.get();
-
-      if (!notifDoc.exists) {
-        batch.set(notifRef, {
-          suscripcionId: susDoc.id,
-          usuarioNombre: sus.usuarioNombre || '',
-          planNombre: sus.planNombre || '',
-          diasRestantes,
-          fechaFin: sus.fechaFin,
-          fechaGenerada: admin.firestore.FieldValue.serverTimestamp(),
-          leida: false,
-        });
-        batchCount++;
-        notificacionesCreadas++;
-
-        try {
-          const enviado = await telegram.enviarNotificacionSuscripcion(
-            {
-              usuarioNombre: sus.usuarioNombre || '',
-              planNombre: sus.planNombre || '',
-              diasRestantes,
-              fechaFin: sus.fechaFin as unknown as { toDate(): Date },
-              estado: sus.estado || 'activa',
-            },
-            { appUrl: APP_URL() }
-          );
-          if (enviado) telegramEnviados++;
-        } catch (err) {
-          console.error(`Error enviando Telegram suscripción para ${sus.usuarioNombre}:`, err);
-        }
-
-        if (batchCount >= MAX_BATCH_SIZE) {
-          await batch.commit();
-          batch = db.batch();
-          batchCount = 0;
-        }
-      }
+      const { creada, enviada } = await registrarYEnviar(notifId, {
+        suscripcionId: susDoc.id,
+        usuarioNombre: sus.usuarioNombre || '',
+        planNombre: sus.planNombre || '',
+        diasRestantes,
+        fechaFin: sus.fechaFin,
+        fechaGenerada: admin.firestore.FieldValue.serverTimestamp(),
+        leida: false,
+      }, () =>
+        telegram.enviarNotificacionSuscripcion(
+          {
+            usuarioNombre: sus.usuarioNombre || '',
+            planNombre: sus.planNombre || '',
+            diasRestantes,
+            fechaFin: sus.fechaFin as unknown as { toDate(): Date },
+            estado: sus.estado || 'activa',
+          },
+          { appUrl: APP_URL() }
+        )
+      );
+      if (creada) notificacionesCreadas++;
+      if (enviada) telegramEnviados++;
     }
   }
 
@@ -241,50 +226,30 @@ export async function generarNotificacionesVencimientos(): Promise<ResultadoVenc
       const hoyStr = hoy.toISOString().split('T')[0];
       const notifId = `cuenta_${cuentaDoc.id}_${hoyStr}`;
 
-      const notifRef = db.collection('notificaciones').doc(notifId);
-      const notifDoc = await notifRef.get();
-
-      if (!notifDoc.exists) {
-        batch.set(notifRef, {
-          cuentaId: cuentaDoc.id,
-          proveedor: cuenta.proveedor || '',
-          correoCuenta: cuenta.correoCuenta || '',
-          diasRestantes,
-          fechaVencimiento,
-          propietarioId: cuenta.propietarioId,
-          fechaGenerada: admin.firestore.FieldValue.serverTimestamp(),
-          leida: false,
-        });
-        batchCount++;
-        notificacionesCreadas++;
-
-        try {
-          const enviado = await telegram.enviarNotificacionCuentaVencimiento(
-            {
-              proveedor: cuenta.proveedor || '',
-              correoCuenta: cuenta.correoCuenta || '',
-              diasRestantes,
-              fechaVencimiento,
-              propietarioId: cuenta.propietarioId,
-            },
-            { appUrl: APP_URL() }
-          );
-          if (enviado) telegramEnviados++;
-        } catch (err) {
-          console.error(`Error enviando Telegram cuenta para ${cuenta.proveedor}:`, err);
-        }
-
-        if (batchCount >= MAX_BATCH_SIZE) {
-          await batch.commit();
-          batch = db.batch();
-          batchCount = 0;
-        }
-      }
+      const { creada, enviada } = await registrarYEnviar(notifId, {
+        cuentaId: cuentaDoc.id,
+        proveedor: cuenta.proveedor || '',
+        correoCuenta: cuenta.correoCuenta || '',
+        diasRestantes,
+        fechaVencimiento,
+        propietarioId: cuenta.propietarioId,
+        fechaGenerada: admin.firestore.FieldValue.serverTimestamp(),
+        leida: false,
+      }, () =>
+        telegram.enviarNotificacionCuentaVencimiento(
+          {
+            proveedor: cuenta.proveedor || '',
+            correoCuenta: cuenta.correoCuenta || '',
+            diasRestantes,
+            fechaVencimiento,
+            propietarioId: cuenta.propietarioId,
+          },
+          { appUrl: APP_URL() }
+        )
+      );
+      if (creada) notificacionesCreadas++;
+      if (enviada) telegramEnviados++;
     }
-  }
-
-  if (batchCount > 0) {
-    await batch.commit();
   }
 
   // ── Auto-cleanup: liberar perfiles de clientes vencidos (1 día de gracia / fechaVencimiento < hoy) ──
