@@ -238,6 +238,9 @@ describe('VerificarEmail OTP Flow Component', () => {
 
     rerender(<MemoryRouter><VerificarEmail /></MemoryRouter>);
     expect(screen.getByRole('status')).toHaveTextContent('Cambio pendiente para nuevo@dominio.com');
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Buscá el enlace en la bandeja de entrada del nuevo correo. Si no lo encontrás, revisá la carpeta de spam.'
+    );
     expect(mockEnviarCodigoOTP).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByText('Reenviar código'));

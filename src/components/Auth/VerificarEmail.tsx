@@ -196,7 +196,8 @@ export default function VerificarEmail() {
 
             {pendingEmail && (
               <p role="status" className="mb-3 w-full break-words text-left text-sm text-slate-300">
-                Cambio pendiente para <strong>{pendingEmail}</strong>. Buscá el enlace en ese correo.
+                Cambio pendiente para <strong>{pendingEmail}</strong>.
+                Buscá el enlace en la bandeja de entrada del nuevo correo. Si no lo encontrás, revisá la carpeta de spam.
                 Después de confirmarlo, cerrá sesión y volvé a ingresar con la nueva dirección.
                 Mientras tanto, el código sigue correspondiendo al destinatario actual.
               </p>

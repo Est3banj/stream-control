@@ -239,7 +239,8 @@ export default function Ajustes() {
           {pendingEmail && (
             <p role="status" className="break-words text-sm text-slate-300">
               Cambio pendiente para <strong>{pendingEmail}</strong>. Tu correo actual sigue activo.
-              Buscá el enlace en el nuevo correo. Después de confirmarlo, cerrá sesión y volvé a ingresar con la nueva dirección.
+              Buscá el enlace en la bandeja de entrada del nuevo correo. Si no lo encontrás, revisá la carpeta de spam.
+              Después de confirmarlo, cerrá sesión y volvé a ingresar con la nueva dirección.
             </p>
           )}
           <button
