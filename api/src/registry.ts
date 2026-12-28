@@ -57,6 +57,7 @@ export const FN_REGISTRY: Record<string, RouteDef> = {
   desvincularTelegram: { auth: 'bearer', handler: handlers.desvincularTelegram },
   onNuevoUsuario: { auth: 'bearer', handler: handlers.onNuevoUsuario },
   onNotificacionEmail: { auth: 'bearer', handler: handlers.onNotificacionEmail },
+  onNotificacionEmailV2: { auth: 'bearer', handler: handlers.onNotificacionEmailV2 },
 
   // ── 8 none ──
   validarToken: {

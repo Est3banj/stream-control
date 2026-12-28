@@ -102,11 +102,22 @@ export async function onNuevoUsuario(req: AuthedReq): Promise<unknown> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// onNotificacionEmail — bearer, post-write de notificacionesEmail (AD-3 Choice B)
+// Rutas bearer post-write; cada versión queda atada a su propia colección.
 // Valida doc.uid === req.auth.uid; claim transaccional procesadoEnviado.
 // ─────────────────────────────────────────────────────────────────────────
 
 export async function onNotificacionEmail(req: AuthedReq): Promise<unknown> {
+  return procesarNotificacionEmail(req, 'notificacionesEmail');
+}
+
+export async function onNotificacionEmailV2(req: AuthedReq): Promise<unknown> {
+  return procesarNotificacionEmail(req, 'notificacionesEmailV2');
+}
+
+async function procesarNotificacionEmail(
+  req: AuthedReq,
+  collectionName: 'notificacionesEmail' | 'notificacionesEmailV2',
+): Promise<unknown> {
   if (!req.auth) {
     throw new APIError('unauthenticated', 'Debes iniciar sesión');
   }
@@ -118,7 +129,7 @@ export async function onNotificacionEmail(req: AuthedReq): Promise<unknown> {
     throw new APIError('invalid-argument', 'notificacionId inválido');
   }
 
-  const docRef = db.collection('notificacionesEmail').doc(notificacionId);
+  const docRef = db.collection(collectionName).doc(notificacionId);
   const snap = await docRef.get();
   const data = snap.data();
   if (!data) {

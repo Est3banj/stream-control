@@ -21,6 +21,19 @@ const fireAndForget = (fn: string, data?: unknown): void => {
   callFunction(fn, data).catch(() => callFunction(fn, data).catch(() => undefined));
 };
 
+async function encolarNotificacionSeguridad(uid: string, tipo: 'email_changed' | 'password_changed'): Promise<void> {
+  try {
+    const ref = await addDoc(collection(db, 'notificacionesEmailV2'), {
+      tipo,
+      uid,
+      fecha: new Date().toISOString(),
+    });
+    fireAndForget('onNotificacionEmailV2', { notificacionId: ref.id });
+  } catch (e) {
+    console.error('Error encolando notificación email:', e);
+  }
+}
+
 interface AuthContextValue {
   user: FirebaseUserWithData | null;
   login: (email: string, password: string) => Promise<UserCredential>;
@@ -403,34 +416,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await updateDoc(doc(db, "usuarios", auth.currentUser.uid), { correo: newEmail });
     // updateEmail resetea emailVerified a false → el usuario debe re-verificar
     setUser(prev => prev ? { ...prev, correo: newEmail, emailVerified: false } as FirebaseUserWithData : null);
-    try {
-      const ref = await addDoc(collection(db, 'notificacionesEmail'), {
-        tipo: 'email_changed',
-        uid: auth.currentUser.uid,
-        fecha: new Date().toISOString(),
-      });
-      // Post-write trigger v2 onNotificacionEmail → fire-and-forget (1 reintento, no bloquea)
-      fireAndForget('onNotificacionEmail', { notificacionId: ref.id });
-    } catch (e) {
-      console.error('Error encolando notificación email:', e);
-    }
+    await encolarNotificacionSeguridad(auth.currentUser.uid, 'email_changed');
   };
 
   const updateUserPassword = async (newPassword: string, currentPassword: string): Promise<void> => {
     if (!auth.currentUser) throw new Error("No hay sesión activa");
     await reauthenticate(currentPassword);
     await updatePassword(auth.currentUser, newPassword);
-    try {
-      const ref = await addDoc(collection(db, 'notificacionesEmail'), {
-        tipo: 'password_changed',
-        uid: auth.currentUser.uid,
-        fecha: new Date().toISOString(),
-      });
-      // Post-write trigger v2 onNotificacionEmail → fire-and-forget (1 reintento, no bloquea)
-      fireAndForget('onNotificacionEmail', { notificacionId: ref.id });
-    } catch (e) {
-      console.error('Error encolando notificación email:', e);
-    }
+    await encolarNotificacionSeguridad(auth.currentUser.uid, 'password_changed');
   };
 
   return (

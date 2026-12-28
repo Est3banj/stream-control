@@ -265,9 +265,9 @@ Generadas por el cron diario. Incluyen vencimientos de clientes, mora, suscripci
 
 Documento único con configuración global: WhatsApp de soporte, etc.
 
-### 5.11. Colección `notificacionesEmail`
+### 5.11. Colecciones de avisos de seguridad
 
-Documentos temporales para enviar emails de notificación (password_changed, email_changed). El trigger `onNotificacionEmail` los procesa.
+`notificacionesEmailV2` guarda altas de `password_changed` y `email_changed` con `uid`, `tipo` y `fecha`. El cliente llama a Express (`onNotificacionEmailV2`), que obtiene el destinatario de Firebase Auth y reclama el documento antes de enviar. `notificacionesEmail` queda para clientes anteriores durante la transición; el trigger histórico sigue escuchando esa colección. Ver el [rollout](../functions/README.md#retiro-del-trigger-de-correos-de-seguridad).
 
 ---
 

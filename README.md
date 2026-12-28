@@ -154,7 +154,8 @@ streamcontrol/
 | Endpoint | Auth | Propósito |
 |---------|------|-----------|
 | `onNuevoUsuario` | Bearer | Email de bienvenida (fire-and-forget, flags transaccionales) |
-| `onNotificacionEmail` | Bearer | Email cambio password/correo (fire-and-forget) |
+| `onNotificacionEmailV2` | Bearer | Email cambio password/correo desde `notificacionesEmailV2` |
+| `onNotificacionEmail` | Bearer | Compatibilidad temporal con `notificacionesEmail` |
 | `enviarCorreoRecuperacion` | none | Enlace de reset password (rate-limit email 1/60s) |
 | `enviarCorreoVerificacion` | none | Reenvío de verificación de email |
 | `telegramWebhook` | none (raw) | Webhook del bot de Telegram (secret_token) |
@@ -170,7 +171,7 @@ streamcontrol/
 | `listarVerificados` | Admin | Lista usuarios verificados |
 | `cleanupNoVerificados` | Cron | Limpieza de usuarios no verificados (x-cron-secret) |
 
-> **Migración Vercel (2026-08)**: las Cloud Functions fueron portadas a este backend Express en Vercel (`api/` — sección Backend Express). Los triggers de Firestore (`onNuevoUsuario`, `onNotificacionEmail`) ya NO existen como triggers: el frontend los invoca como llamadas explícitas fire-and-forget (1 reintento) tras cada write. **Esto pierde la garantía de at-least-once**: si el proceso muere entre el write y la llamada, el email se pierde (recuperable a mano: reenviar desde admin o escribir el doc y reinvocar). La idempotencia está protegida con claims transaccionales (`emailBienvenidaEnviado`, `procesadoEnviado`): reintentos duplicados no reenvían emails.
+> **Migración Vercel**: el frontend invoca explícitamente los handlers Express tras las escrituras (fire-and-forget con un reintento). Si el cliente se cierra entre la escritura y la llamada, puede perderse el aviso. Los claims transaccionales (`emailBienvenidaEnviado`, `procesadoEnviado`) evitan reenvíos por intentos duplicados de Express. El trigger de seguridad histórico sigue activo sobre la cola legacy; ver [rollout y cierre](functions/README.md#retiro-del-trigger-de-correos-de-seguridad).
 
 ### Planes y Suscripciones
 

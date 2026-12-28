@@ -344,6 +344,16 @@ service cloud.firestore {
       allow read: if isAdmin();
       allow update, delete: if false;
     }
+
+    match /notificacionesEmailV2/{docId} {
+      // El destinatario y la marca de procesamiento solo los define Express.
+      allow create: if isAuthenticated() &&
+        request.resource.data.keys().hasOnly(['uid', 'tipo', 'fecha']) &&
+        request.resource.data.uid == getUserId() &&
+        request.resource.data.tipo in ['password_changed', 'email_changed'] &&
+        request.resource.data.fecha is string;
+      allow read, update, delete: if false;
+    }
     
     // ============================================
     // COLECCIÓN: cuentas

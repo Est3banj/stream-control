@@ -10,6 +10,11 @@ const firebase = vi.hoisted(() => ({
   signIn: vi.fn(),
   createUser: vi.fn(),
   setDoc: vi.fn(),
+  updateDoc: vi.fn(),
+  addDoc: vi.fn(),
+  reauthenticate: vi.fn(),
+  updateEmail: vi.fn(),
+  updatePassword: vi.fn(),
   callFunction: vi.fn(),
   observe: vi.fn(),
 }));
@@ -22,11 +27,18 @@ vi.mock('firebase/auth', () => ({
   createUserWithEmailAndPassword: firebase.createUser,
   signInWithPopup: firebase.signIn,
   GoogleAuthProvider: class {},
+  EmailAuthProvider: { credential: vi.fn() },
+  reauthenticateWithCredential: firebase.reauthenticate,
+  updateEmail: firebase.updateEmail,
+  updatePassword: firebase.updatePassword,
 }));
 vi.mock('firebase/firestore', () => ({
   doc: vi.fn((_db, _collection, uid) => uid),
   getDocFromServer: firebase.getProfile,
   setDoc: firebase.setDoc,
+  updateDoc: firebase.updateDoc,
+  collection: vi.fn((_db, name) => name),
+  addDoc: firebase.addDoc,
 }));
 vi.mock('../lib/apiClient', () => ({ callFunction: firebase.callFunction }));
 
@@ -68,6 +80,44 @@ beforeEach(() => {
   firebase.signOut.mockImplementation(async () => changeSession(null));
   firebase.getProfile.mockResolvedValue(snapshot(activeProfile));
   firebase.callFunction.mockResolvedValue(undefined);
+});
+
+describe('AuthProvider security notifications', () => {
+  it.each([
+    ['updateUserEmail', 'email_changed', 'new@example.com', firebase.updateEmail],
+    ['updateUserPassword', 'password_changed', 'new-password', firebase.updatePassword],
+  ] as const)('%s writes only V2 and retries only the V2 route', async (method, tipo, value, updateCredential) => {
+    firebase.auth.currentUser = account;
+    firebase.addDoc.mockResolvedValue({ id: 'notification-1' });
+    firebase.callFunction.mockRejectedValueOnce(new Error('offline'));
+    const { result } = renderHook(useAuth, { wrapper: AuthProvider });
+    await waitFor(() => expect(result.current.user?.uid).toBe(account.uid));
+
+    await act(async () => result.current[method](value, 'current-password'));
+
+    expect(updateCredential).toHaveBeenCalledWith(account, value);
+    expect(firebase.addDoc.mock.calls).toEqual([['notificacionesEmailV2', {
+      uid: account.uid, tipo, fecha: expect.any(String),
+    }]]);
+    expect(firebase.callFunction.mock.calls).toEqual([
+      ['onNotificacionEmailV2', { notificacionId: 'notification-1' }],
+      ['onNotificacionEmailV2', { notificacionId: 'notification-1' }],
+    ]);
+  });
+
+  it('does not fall back to the legacy queue when the V2 write fails', async () => {
+    firebase.auth.currentUser = account;
+    firebase.addDoc.mockRejectedValueOnce(new Error('permission-denied'));
+    vi.spyOn(console, 'error').mockImplementationOnce(() => {});
+    const { result } = renderHook(useAuth, { wrapper: AuthProvider });
+    await waitFor(() => expect(result.current.user?.uid).toBe(account.uid));
+
+    await act(async () => result.current.updateUserPassword('new-password', 'current-password'));
+
+    expect(firebase.updatePassword).toHaveBeenCalledOnce();
+    expect(firebase.addDoc).toHaveBeenCalledOnce();
+    expect(firebase.callFunction).not.toHaveBeenCalled();
+  });
 });
 
 describe('AuthProvider account admission', () => {
