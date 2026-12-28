@@ -406,8 +406,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       const ref = await addDoc(collection(db, 'notificacionesEmail'), {
         tipo: 'email_changed',
-        nuevoCorreo: newEmail,
-        nombre: user?.nombre || 'Usuario',
         uid: auth.currentUser.uid,
         fecha: new Date().toISOString(),
       });
@@ -425,7 +423,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       const ref = await addDoc(collection(db, 'notificacionesEmail'), {
         tipo: 'password_changed',
-        nombre: user?.nombre || 'Usuario',
         uid: auth.currentUser.uid,
         fecha: new Date().toISOString(),
       });

@@ -12,7 +12,7 @@ import { onSchedule } from 'firebase-functions/v2/scheduler';
 import * as admin from 'firebase-admin';
 import * as telegram from './telegram';
 import { APP_URL } from './telegram';
-import { sendWelcomeEmail, sendPasswordChangedEmail, sendEmailChangedEmail, sendResetPasswordEmail, sendVerificationEmail } from './email';
+import { sendWelcomeEmail, sendResetPasswordEmail, sendVerificationEmail } from './email';
 import { desasignarPerfil as desasignarPerfilCore, limpiarPerfilesVencidos } from './src/desasignar';
 export { generarToken, validarToken, consultarCodigo, guardarCredenciales, toggleToken, consultarCodigoDirecto, generarTokenSubdistribuidor, obtenerCredencialesCuenta } from './src/codigos';
 
@@ -452,43 +452,8 @@ export const desvincularTelegram = onCall(
     }
   });
 
-/**
- * Cuando se crea una notificación de cambio en notificacionesEmail,
- * envía un email de confirmación al usuario.
- * 
- * Tipos: 'password_changed', 'email_changed'
- */
-export const onNotificacionEmail = onDocumentCreated(
-  { document: 'notificacionesEmail/{docId}', secrets: ['SMTP_USER', 'SMTP_PASS'] },
-  async (event) => {
-    const snap = event.data;
-    if (!snap) return;
-    const data = snap.data();
-    const { tipo, nombre, correo, nuevoCorreo } = data as Record<string, string>;
-
-    if (!tipo) {
-      console.log('⏭️ Notificación sin tipo, ignorando');
-      return;
-    }
-
-    try {
-      if (tipo === 'password_changed') {
-        const userDoc = await admin.firestore().collection('usuarios').doc(data.uid).get();
-        const userData = userDoc.data();
-        const userEmail = userData?.correo || data.correo;
-        if (userEmail) {
-          await sendPasswordChangedEmail(userEmail, nombre || 'Usuario');
-        }
-      } else if (tipo === 'email_changed') {
-        if (nuevoCorreo) {
-          await sendEmailChangedEmail(nuevoCorreo, nombre || 'Usuario', nuevoCorreo);
-        }
-      }
-      console.log(`✅ ${tipo} email sent for`, nombre);
-    } catch (error) {
-      console.error(`❌ Failed to send ${tipo} email:`, error);
-    }
-  });
+// Sobrescribe el trigger ya desplegado; la API autenticada es la única que envía.
+export const onNotificacionEmail = onDocumentCreated('notificacionesEmail/{docId}', () => {});
 
 /**
  * Envía un correo con un enlace para restablecer la contraseña.

@@ -105,15 +105,23 @@ describe('onNuevoUsuario (trigger bearer, claim transaccional)', () => {
 
 describe('onNotificacionEmail (trigger bearer, claim transaccional)', () => {
   beforeEach(() => {
-    backend.auth.setToken(TK, { uid: 'uid-1' });
+    backend.auth.setToken(TK, { uid: 'uid-1', email: 'stale@example.com' });
+    backend.auth.addAuthUser({
+      uid: 'uid-1',
+      email: 'ana@example.com',
+      emailVerified: false,
+      providerData: [],
+      metadata: {},
+    });
   });
 
-  it('password_changed → envía y marca procesadoEnviado', async () => {
+  it('password_changed → ignora correo del perfil y de la cola', async () => {
+    backend.seed('usuarios', 'uid-1', { correo: 'profile@example.com' });
     backend.seed('notificacionesEmail', 'notif-1', {
       uid: 'uid-1',
       tipo: 'password_changed',
       nombre: 'Ana',
-      correo: 'ana@example.com',
+      correo: 'queued@example.com',
     });
 
     const res = await request(app)
@@ -147,6 +155,20 @@ describe('onNotificacionEmail (trigger bearer, claim transaccional)', () => {
     expect(emailMocks.sendMail).not.toHaveBeenCalled();
   });
 
+  it('invocaciones concurrentes → un solo envío', async () => {
+    backend.seed('notificacionesEmail', 'notif-1', { uid: 'uid-1', tipo: 'password_changed' });
+    const invoke = () => request(app)
+      .post('/api/onNotificacionEmail')
+      .set('Authorization', `Bearer ${TK}`)
+      .send({ data: { notificacionId: 'notif-1' } });
+
+    const responses = await Promise.all([invoke(), invoke()]);
+
+    expect(responses.map(res => res.status)).toEqual([200, 200]);
+    expect(responses.map(res => res.body.result)).toContainEqual({ success: true, alreadyProcessed: true });
+    expect(emailMocks.sendMail).toHaveBeenCalledTimes(1);
+  });
+
   it('doc de otro usuario → 403 permission-denied', async () => {
     backend.seed('notificacionesEmail', 'notif-1', { uid: 'uid-otro', tipo: 'password_changed' });
 
@@ -157,9 +179,11 @@ describe('onNotificacionEmail (trigger bearer, claim transaccional)', () => {
 
     expect(res.status).toBe(403);
     expect(res.body.error.code).toBe('permission-denied');
+    expect(backend.auth.getUser).not.toHaveBeenCalled();
+    expect(emailMocks.sendMail).not.toHaveBeenCalled();
   });
 
-  it('email_changed → usa nuevoCorreo', async () => {
+  it('email_changed → usa el correo actual de Auth aunque todavía no esté verificado', async () => {
     backend.seed('notificacionesEmail', 'notif-2', {
       uid: 'uid-1',
       tipo: 'email_changed',
@@ -173,7 +197,31 @@ describe('onNotificacionEmail (trigger bearer, claim transaccional)', () => {
       .send({ data: { notificacionId: 'notif-2' } });
 
     expect(res.status).toBe(200);
-    expect(emailMocks.sendMail).toHaveBeenCalledWith(expect.objectContaining({ to: 'nueva@example.com' }));
+    expect(emailMocks.sendMail).toHaveBeenCalledWith(expect.objectContaining({
+      to: 'ana@example.com',
+      html: expect.stringContaining('ana@example.com'),
+    }));
+    expect(emailMocks.sendMail.mock.calls[0][0]).toEqual(expect.objectContaining({
+      html: expect.not.stringContaining('nueva@example.com'),
+    }));
+  });
+
+  it('sin correo en Auth → no usa destinatarios alternativos', async () => {
+    backend.auth.getUser.mockResolvedValue({ uid: 'uid-1' });
+    backend.seed('usuarios', 'uid-1', { correo: 'profile@example.com' });
+    backend.seed('notificacionesEmail', 'notif-3', {
+      uid: 'uid-1',
+      tipo: 'password_changed',
+      correo: 'queued@example.com',
+    });
+
+    const res = await request(app)
+      .post('/api/onNotificacionEmail')
+      .set('Authorization', `Bearer ${TK}`)
+      .send({ data: { notificacionId: 'notif-3' } });
+
+    expect(res.body.result).toEqual({ success: true, skipped: true });
+    expect(emailMocks.sendMail).not.toHaveBeenCalled();
   });
 
   it('notificacionId faltante → 400; inexistente → 404', async () => {

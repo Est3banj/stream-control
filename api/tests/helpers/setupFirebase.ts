@@ -17,6 +17,7 @@ import { createFirestoreFake, type FirestoreFake } from './firestoreFake.js';
 
 export interface FakeAuthUser {
   uid: string;
+  email?: string;
   emailVerified: boolean;
   providerData: Array<{ providerId: string }>;
   metadata: { creationTime?: string };
@@ -31,6 +32,7 @@ export interface AuthFake {
   listUsers: ReturnType<typeof vi.fn>;
   deleteUser: ReturnType<typeof vi.fn>;
   updateUser: ReturnType<typeof vi.fn>;
+  getUser: ReturnType<typeof vi.fn>;
   getUserByEmail: ReturnType<typeof vi.fn>;
 }
 
@@ -65,6 +67,13 @@ function makeAuthFake(): AuthFake {
     })),
     deleteUser: vi.fn(async () => undefined),
     updateUser: vi.fn(async (_uid: string, _data: Record<string, unknown>) => undefined),
+    getUser: vi.fn(async (uid: string) => {
+      const user = users.find(u => u.uid === uid);
+      if (!user) {
+        throw Object.assign(new Error('Firebase Auth user not found'), { code: 'auth/user-not-found' });
+      }
+      return { ...user };
+    }),
     getUserByEmail: vi.fn(async (email: string) => {
       const user = users.find(u => (u as unknown as { email?: string }).email === email);
       if (user) return { ...user };

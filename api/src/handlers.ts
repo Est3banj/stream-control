@@ -114,58 +114,54 @@ export async function onNotificacionEmail(req: AuthedReq): Promise<unknown> {
   const uid = req.auth.uid;
   const { notificacionId } = dataOf(req);
 
-  if (!notificacionId) {
-    throw new APIError('invalid-argument', 'notificacionId es requerido');
+  if (!esIdDocumento(notificacionId)) {
+    throw new APIError('invalid-argument', 'notificacionId inválido');
   }
 
-  const docRef = db.collection('notificacionesEmail').doc(notificacionId as string);
+  const docRef = db.collection('notificacionesEmail').doc(notificacionId);
   const snap = await docRef.get();
-  if (!snap.exists) {
+  const data = snap.data();
+  if (!data) {
     throw new APIError('not-found', 'Notificación no encontrada');
   }
 
-  const data = snap.data() as Record<string, string>;
   if (data.uid !== uid) {
     throw new APIError('permission-denied', 'No tienes permisos sobre esta notificación');
   }
 
-  // Claim transaccional: exactamente una invocación envía
-  let claimed = false;
-  await db.runTransaction(async (transaction) => {
+  if (data.procesadoEnviado === true) {
+    return { success: true, alreadyProcessed: true };
+  }
+
+  const { tipo } = data;
+  if (tipo !== 'password_changed' && tipo !== 'email_changed') {
+    return { success: true, skipped: true };
+  }
+
+  // El perfil de Firestore y el documento de cola son editables por el cliente.
+  const { email } = await getAdmin().auth().getUser(uid);
+  if (!email) {
+    return { success: true, skipped: true };
+  }
+
+  const claimed = await db.runTransaction(async (transaction) => {
     const txSnap = await transaction.get(docRef);
-    if (!txSnap.exists) return;
     const txData = txSnap.data();
-    if (txData?.procesadoEnviado === true) return;
+    if (!txData || txData.uid !== uid || txData.tipo !== tipo || txData.procesadoEnviado === true) {
+      return false;
+    }
     transaction.update(docRef, { procesadoEnviado: true });
-    claimed = true;
+    return true;
   });
 
   if (!claimed) {
     return { success: true, alreadyProcessed: true };
   }
 
-  const { tipo, nombre, correo, nuevoCorreo } = data;
-  if (!tipo) {
-    console.log('⏭️ Notificación sin tipo, ignorando');
-    return { success: true, skipped: true };
-  }
-
-  try {
-    if (tipo === 'password_changed') {
-      const userDoc = await db.collection('usuarios').doc(uid).get();
-      const userData = userDoc.data();
-      const userEmail = userData?.correo || correo;
-      if (userEmail) {
-        await sendPasswordChangedEmail(userEmail as string, nombre || 'Usuario');
-      }
-    } else if (tipo === 'email_changed') {
-      if (nuevoCorreo) {
-        await sendEmailChangedEmail(nuevoCorreo, nombre || 'Usuario', nuevoCorreo);
-      }
-    }
-    console.log(`✅ ${tipo} email sent for`, nombre);
-  } catch (error) {
-    console.error(`❌ Failed to send ${tipo} email:`, error);
+  if (tipo === 'password_changed') {
+    await sendPasswordChangedEmail(email, 'Usuario');
+  } else {
+    await sendEmailChangedEmail(email, 'Usuario', email);
   }
 
   return { success: true };
