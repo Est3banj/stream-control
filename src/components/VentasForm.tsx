@@ -1,8 +1,7 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { db } from '../firebase';
 import {
-  collection, addDoc, setDoc, doc, serverTimestamp, getDoc,
-  increment, updateDoc, query, where, getDocs, writeBatch,
+  collection, doc, serverTimestamp, getDoc, query, where, getDocs,
 } from 'firebase/firestore';
 import { useAuth } from '../contexts/AuthContext';
 import usePermisos from '../hooks/usePermisos';
@@ -14,6 +13,7 @@ import toast from 'react-hot-toast';
 import { callFunction } from '../lib/apiClient';
 import { useMoneda } from '../hooks/useMoneda';
 import type { VentaInput } from '../types/venta';
+import { crearIdVenta, InventarioVentaError, registrarVenta } from '../lib/registrarVenta';
 
 // ─── Types ───────────────────────────────────────────────────────────────
 
@@ -236,6 +236,8 @@ export default function VentasForm({ initialData }: VentasFormProps) {
   // ─── Shared state ───
   const [utilidad, setUtilidad] = useState(0);
   const [submitting, setSubmitting] = useState(false);
+  const submissionInFlight = useRef(false);
+  const pendingSubmission = useRef<{ fingerprint: string; id: string } | null>(null);
   const [cuentaId, setCuentaId] = useState<string | null>(null);
   const [perfilAsignado, setPerfilAsignado] = useState<string | null>(null);
   const [perfilPinSeleccionado, setPerfilPinSeleccionado] = useState<string | null>(null);
@@ -511,402 +513,261 @@ export default function VentasForm({ initialData }: VentasFormProps) {
     return null;
   };
 
-  // ─── Submit: Simple (backward compatible) ───
-  const handleSubmitSimple = async () => {
-    if (!user) { toast.error('Error: Usuario no autenticado.'); return; }
-
-    const err = validarSimple();
-    if (err) { toast.error(err); return; }
-
-    // ⚠️ Bloqueo anti-doble clic: se activa ANTES del primer await
-    // para que el botón se deshabilite antes de que JavaScript suelte el event loop
-    setSubmitting(true);
+  const prepararEnvio = async (propietarioId: string, fingerprint: string) => {
+    if (pendingSubmission.current?.fingerprint === fingerprint) return pendingSubmission.current.id;
 
     // Duplicate phone check
     try {
       const dupQuery = query(
         collection(db, 'clientes'),
-        where('propietarioId', '==', user.uid),
+        where('propietarioId', '==', propietarioId),
         where('telefono', '==', venta.telefono.trim()),
       );
       const dupSnap = await getDocs(dupQuery);
       if (!dupSnap.empty) {
         const existingName = dupSnap.docs[0].data().nombre as string;
         if (existingName !== venta.nombre.trim()) {
-          setSubmitting(false);
-          return toast.error(`El teléfono ${venta.telefono} ya está registrado con "${existingName}". Usá otro teléfono o editá el cliente existente.`);
+          toast.error(`El teléfono ${venta.telefono} ya está registrado con "${existingName}". Usá otro teléfono o editá el cliente existente.`);
+          return null;
         }
       }
     } catch { console.warn('No se pudo verificar teléfono duplicado'); }
 
     // Quota check (solo si es cliente nuevo)
-    const cuota = await validarCuotaCliente(user.uid, venta.nombre, permisos.clienteLimit);
+    const cuota = await validarCuotaCliente(propietarioId, venta.nombre, permisos.clienteLimit);
     if (!cuota.permitido) {
-      setSubmitting(false);
       showUpgradeModal();
-      return toast.error(cuota.mensajeError || 'Límite de clientes alcanzado');
+      toast.error(cuota.mensajeError || 'Límite de clientes alcanzado');
+      return null;
     }
 
-    try {
-      const fechaInicioDate = new Date(venta.fechaInicio);
-      const dias = Number(venta.diasServicio);
-      const fechaVencimientoDate = new Date(fechaInicioDate);
-      fechaVencimientoDate.setDate(fechaVencimientoDate.getDate() + dias);
-      const fechaVencimiento = fechaVencimientoDate.toISOString().split('T')[0];
+    const id = crearIdVenta(propietarioId);
+    pendingSubmission.current = { id, fingerprint };
+    return id;
+  };
 
-      const perfilesValidos = venta.perfiles.filter(p => p.nombre || p.pin);
-      const nuevaVenta: VentaInput = {
-        ...venta,
-        perfiles: perfilesValidos,
-        diasServicio: Number(venta.diasServicio),
-        pantallas: Number(venta.pantallas),
-        precioVenta: Number(venta.precioVenta),
-        costoServicio: Number(venta.costoServicio),
-        utilidad: Number(utilidad),
-        pagado: venta.pagado,
-        saldoPendiente: venta.pagado ? 0 : Number(venta.saldoPendiente || 0),
-        fechaRegistro: serverTimestamp(),
-        fechaRegistroSistema: null,
-        fechaVenta: venta.fechaVenta,
-        propietarioId: user.uid!,
-        usuarioEmail: user.email!,
-        fechaVencimiento,
-        ...(cuentaId ? { cuentaId } : {}),
-        ...(perfilAsignado ? { perfilNombre: perfilAsignado } : {}),
-        ...(perfilPinSeleccionado ? { perfilPin: perfilPinSeleccionado } : {}),
-        ...(costoPorPerfil ? { costoPorPerfil } : {}),
-        monedaVenta: moneda,
-        tasaVenta: tasa,
-      };
+  // ─── Submit: Simple (backward compatible) ───
+  const handleSubmitSimple = async (id: string) => {
+    if (!user) return;
+    const fechaInicioDate = new Date(venta.fechaInicio);
+    const dias = Number(venta.diasServicio);
+    const fechaVencimientoDate = new Date(fechaInicioDate);
+    fechaVencimientoDate.setDate(fechaVencimientoDate.getDate() + dias);
+    const fechaVencimiento = fechaVencimientoDate.toISOString().split('T')[0];
 
-      // ── 1. Marcar perfil PRIMERO (antes de escribir cualquier cosa) ──
-      // Si falla, no se crea ni venta ni cliente ni movimiento → datos consistentes
-      if (cuentaId && perfilAsignado) {
-        const cuentaRef = doc(db, 'cuentas', cuentaId);
-        const cuentaSnap = await getDoc(cuentaRef);
-        if (!cuentaSnap.exists()) throw new Error('La cuenta no existe');
-        const perfiles = cuentaSnap.data().perfiles;
-        if (!Array.isArray(perfiles)) throw new Error('perfiles no es un array');
-        const idx = perfiles.findIndex((p: { nombre: string }) => p.nombre === perfilAsignado);
-        if (idx === -1) throw new Error(`Perfil "${perfilAsignado}" no encontrado en la cuenta`);
+    const perfilesValidos = venta.perfiles.filter(p => p.nombre || p.pin);
+    const nuevaVenta: VentaInput = {
+      ...venta,
+      perfiles: perfilesValidos,
+      diasServicio: Number(venta.diasServicio),
+      pantallas: Number(venta.pantallas),
+      precioVenta: Number(venta.precioVenta),
+      costoServicio: Number(venta.costoServicio),
+      utilidad: Number(utilidad),
+      pagado: venta.pagado,
+      saldoPendiente: venta.pagado ? 0 : Number(venta.saldoPendiente || 0),
+      fechaRegistro: serverTimestamp(),
+      fechaRegistroSistema: null,
+      fechaVenta: venta.fechaVenta,
+      propietarioId: user.uid!,
+      usuarioEmail: user.email!,
+      fechaVencimiento,
+      ...(cuentaId ? { cuentaId } : {}),
+      ...(perfilAsignado ? { perfilNombre: perfilAsignado } : {}),
+      ...(perfilPinSeleccionado ? { perfilPin: perfilPinSeleccionado } : {}),
+      ...(costoPorPerfil ? { costoPorPerfil } : {}),
+      monedaVenta: moneda,
+      tasaVenta: tasa,
+    };
 
-        const hoy = new Date().toISOString().split('T')[0];
-        perfiles[idx] = {
-          ...perfiles[idx],
-          estado: 'asignado',
-          clienteNombre: venta.nombre.trim(),
-          fechaAsignacion: hoy,
-        };
-        const quedanDisponibles = perfiles.some((p: { estado: string }) => p.estado === 'disponible');
-        await updateDoc(cuentaRef, {
-          perfiles,
-          ...(quedanDisponibles ? {} : { estado: 'asignada' as const }),
-          updatedAt: serverTimestamp(),
-        });
-      }
+    const clienteData = {
+      nombre: venta.nombre,
+      telefono: venta.telefono,
+      correo: venta.correo,
+      estado: 'activo',
+      plataforma: venta.plataforma,
+      propietarioId: user.uid,
+      usuarioEmail: user.email,
+      fechaVencimiento,
+      ...(cuentaId ? { cuentaId, perfilAsignado: perfilAsignado || '' } : {}),
+    };
+    const montoTotal = Number(venta.pantallas) * Number(venta.precioVenta);
+    const movimiento = {
+      tipo: 'Ingreso',
+      monto: montoTotal,
+      descripcion: `Venta de ${venta.plataforma} (${venta.pantallas} pantallas)`,
+      fecha: serverTimestamp(),
+      propietarioId: user.uid,
+      usuarioEmail: user.email,
+    };
+    await registrarVenta(id, {
+      venta: nuevaVenta,
+      cliente: clienteData,
+      movimiento,
+      asignaciones: cuentaId ? [{
+        cuentaId,
+        perfilNombre: perfilAsignado,
+        renovacion: initialData?.cuentaId === cuentaId &&
+          (initialData.perfilNombre || initialData.perfil || null) === perfilAsignado &&
+          initialData.nombre?.trim() === venta.nombre.trim(),
+      }] : [],
+    });
 
-      // ── 1b. Marcar cuenta completa como asignada ──
-      if (cuentaId && !perfilAsignado) {
-        const cuentaRef = doc(db, 'cuentas', cuentaId);
-        const cuentaSnap = await getDoc(cuentaRef);
-        if (cuentaSnap.exists()) {
-          const cuentaData = cuentaSnap.data();
-          const perfiles = [...(cuentaData.perfiles || [])] as Array<any>;
-          const hoy = new Date().toISOString().split('T')[0];
-          let modified = false;
-          for (let i = 0; i < perfiles.length; i++) {
-            if (perfiles[i].estado === 'disponible') {
-              perfiles[i] = { ...perfiles[i], estado: 'asignado', clienteNombre: venta.nombre.trim(), fechaAsignacion: hoy };
-              modified = true;
-            }
-          }
-          if (modified) {
-            await updateDoc(cuentaRef, {
-              perfiles,
-              estado: 'asignada',
-              updatedAt: serverTimestamp(),
-            });
-          }
-        }
-      }
+    toast.success('Venta registrada correctamente');
 
-      // ── 2. Venta ──
-      await addDoc(collection(db, 'ventas'), nuevaVenta);
-
-      // ── 3. Cliente ──
-      const clienteRef = doc(db, 'clientes', `${user.uid}_${venta.nombre}`);
-      const clienteData = {
-        nombre: venta.nombre,
-        telefono: venta.telefono,
-        correo: venta.correo,
-        estado: 'activo',
-        plataforma: venta.plataforma,
-        propietarioId: user.uid,
-        usuarioEmail: user.email,
-        fechaVencimiento,
-        ...(cuentaId ? { cuentaId, perfilAsignado: perfilAsignado || '' } : {}),
-      };
-      await setDoc(clienteRef, clienteData, { merge: true });
-
-      // Saldo pendiente
-      if (!venta.pagado) {
-        await updateDoc(clienteRef, {
-          saldoPendiente: increment(Number(venta.saldoPendiente)),
-        });
-      }
-
-      // ── 4. Movimiento ──
-      const montoTotal = Number(venta.pantallas) * Number(venta.precioVenta);
-      await addDoc(collection(db, 'movimientos'), {
-        tipo: 'Ingreso',
-        monto: montoTotal,
-        descripcion: `Venta de ${venta.plataforma} (${venta.pantallas} pantallas)`,
-        fecha: serverTimestamp(),
-        propietarioId: user.uid,
-        usuarioEmail: user.email,
-      });
-
-      toast.success('Venta registrada correctamente');
-
-      // Reset
-      setVenta({
-        nombre: '', telefono: '', correo: '', contrasena: '', plataforma: '', pantallas: 1,
-        precioVenta: 0, costoServicio: 0, fechaInicio: '', diasServicio: '',
-        fechaVenta: getToday(), perfiles: [{ nombre: '', pin: '' }], pagado: true, saldoPendiente: '',
-      });
-      setUtilidad(0);
-      setCuentaId(null);
-      setPerfilAsignado(null);
-      setPerfilPinSeleccionado(null);
-      setCostoPorPerfil(0);
-
-    } catch (error) {
-      console.error('Error al registrar la venta:', error);
-      toast.error('Error al registrar la venta. Inténtelo nuevamente.');
-    } finally {
-      setSubmitting(false);
-    }
+    // Reset
+    setVenta({
+      nombre: '', telefono: '', correo: '', contrasena: '', plataforma: '', pantallas: 1,
+      precioVenta: 0, costoServicio: 0, fechaInicio: '', diasServicio: '',
+      fechaVenta: getToday(), perfiles: [{ nombre: '', pin: '' }], pagado: true, saldoPendiente: '',
+    });
+    setUtilidad(0);
+    setCuentaId(null);
+    setPerfilAsignado(null);
+    setPerfilPinSeleccionado(null);
+    setCostoPorPerfil(0);
   };
 
   // ─── Submit: Multi-service ───
-  const handleSubmitMulti = async () => {
-    if (!user) { toast.error('Error: Usuario no autenticado.'); return; }
-
-    const err = validarMulti();
-    if (err) { toast.error(err); return; }
+  const handleSubmitMulti = async (id: string) => {
+    if (!user) return;
 
     const serviciosValidos = servicios.filter(s => s.plataforma.trim() && s.fechaInicio.trim());
     const cantServicios = serviciosValidos.length;
-    if (cantServicios === 0) { toast.error('Completá al menos un servicio con plataforma y fecha.'); return; }
 
-    setSubmitting(true);
+    // Preparar datos de cada servicio con sus fechas de vencimiento
+    const fechasVenc: string[] = [];
+    const serviciosData = serviciosValidos.map(s => {
+      const dias = Number(s.diasServicio) || 1;
+      const fechaInicioDate = new Date(s.fechaInicio);
+      const fechaVencDate = new Date(fechaInicioDate);
+      fechaVencDate.setDate(fechaVencDate.getDate() + dias);
+      const fechaVenc = fechaVencDate.toISOString().split('T')[0];
+      fechasVenc.push(fechaVenc);
 
-    // Duplicate phone check
-    try {
-      const dupQuery = query(
-        collection(db, 'clientes'),
-        where('propietarioId', '==', user.uid),
-        where('telefono', '==', venta.telefono.trim()),
-      );
-      const dupSnap = await getDocs(dupQuery);
-      if (!dupSnap.empty) {
-        const existingName = dupSnap.docs[0].data().nombre as string;
-        if (existingName !== venta.nombre.trim()) {
-          setSubmitting(false);
-          return toast.error(`El teléfono ${venta.telefono} ya está registrado con "${existingName}". Usá otro teléfono o editá el cliente existente.`);
-        }
-      }
-    } catch { console.warn('No se pudo verificar teléfono duplicado'); }
+      return {
+        plataforma: s.plataforma,
+        correo: s.correo || '',
+        contrasena: s.contrasena || '',
+        pantallas: Number(s.pantallas),
+        perfiles: s.perfiles.filter(p => p.nombre || p.pin),
+        fechaInicio: s.fechaInicio,
+        diasServicio: dias,
+        fechaVencimiento: fechaVenc,
+        ...(s.cuentaId ? { cuentaId: s.cuentaId } : {}),
+        ...(s.perfilNombre ? { perfilNombre: s.perfilNombre } : {}),
+        ...(s.perfilPin ? { perfilPin: s.perfilPin } : {}),
+        ...(s.costoPorPerfil ? { costoPorPerfil: s.costoPorPerfil } : {}),
+      };
+    });
 
-    // Quota check (solo si es cliente nuevo)
-    const cuota = await validarCuotaCliente(user.uid, venta.nombre, permisos.clienteLimit);
-    if (!cuota.permitido) {
-      setSubmitting(false);
-      showUpgradeModal();
-      return toast.error(cuota.mensajeError || 'Límite de clientes alcanzado');
-    }
+    const totalPantallas = serviciosValidos.reduce((sum, s) => sum + (Number(s.pantallas) || 0), 0);
+    const maxDias = Math.max(...serviciosValidos.map(s => Number(s.diasServicio) || 1));
+    const fechaVencimiento = fechasVenc.sort().pop() || '';
+    const primeraFechaInicio = serviciosValidos.map(s => s.fechaInicio).sort()[0] || getToday();
+    const plataformaStr = serviciosValidos.map(s => s.plataforma).join(' + ');
 
-    try {
-      // Preparar datos de cada servicio con sus fechas de vencimiento
-      const fechasVenc: string[] = [];
-      const serviciosData = serviciosValidos.map(s => {
-        const dias = Number(s.diasServicio) || 1;
-        const fechaInicioDate = new Date(s.fechaInicio);
-        const fechaVencDate = new Date(fechaInicioDate);
-        fechaVencDate.setDate(fechaVencDate.getDate() + dias);
-        const fechaVenc = fechaVencDate.toISOString().split('T')[0];
-        fechasVenc.push(fechaVenc);
+    // precioVenta y costoServicio: se guardan por-pantalla para que Reportes
+    // (que calcula precioVenta * pantallas) muestre los totales correctos
+    const precioPorPantalla = totalPantallas > 0 ? Number(precioTotalCombo) / totalPantallas : 0;
+    const asignaciones = serviciosValidos.flatMap(({ cuentaId, perfilNombre }) =>
+      cuentaId ? [{ cuentaId, perfilNombre }] : [],
+    );
 
-        return {
-          plataforma: s.plataforma,
-          correo: s.correo || '',
-          contrasena: s.contrasena || '',
-          pantallas: Number(s.pantallas),
-          perfiles: s.perfiles.filter(p => p.nombre || p.pin),
-          fechaInicio: s.fechaInicio,
-          diasServicio: dias,
-          fechaVencimiento: fechaVenc,
-          ...(s.cuentaId ? { cuentaId: s.cuentaId } : {}),
-          ...(s.perfilNombre ? { perfilNombre: s.perfilNombre } : {}),
-          ...(s.perfilPin ? { perfilPin: s.perfilPin } : {}),
-          ...(s.costoPorPerfil ? { costoPorPerfil: s.costoPorPerfil } : {}),
-        };
-      });
+    // UN solo doc — el combo es una sola venta
+    const nuevaVenta = {
+      nombre: venta.nombre,
+      telefono: venta.telefono,
+      correo: '',
+      plataforma: plataformaStr,
+      pantallas: totalPantallas,
+      precioVenta: precioPorPantalla,
+      costoServicio: Number(costoTotalCombo),
+      utilidad: (totalPantallas * precioPorPantalla) - Number(costoTotalCombo),
+      fechaInicio: primeraFechaInicio,
+      diasServicio: maxDias,
+      fechaVenta: venta.fechaVenta,
+      perfil: '',
+      pinPerfil: '',
+      perfiles: [],
+      servicios: serviciosData,
+      pagado: venta.pagado,
+      saldoPendiente: venta.pagado ? 0 : Number(venta.saldoPendiente || 0),
+      fechaRegistro: serverTimestamp(),
+      fechaRegistroSistema: null,
+      propietarioId: user.uid!,
+      usuarioEmail: user.email!,
+      fechaVencimiento,
+    };
 
-      const totalPantallas = serviciosValidos.reduce((sum, s) => sum + (Number(s.pantallas) || 0), 0);
-      const maxDias = Math.max(...serviciosValidos.map(s => Number(s.diasServicio) || 1));
-      const fechaVencimiento = fechasVenc.sort().pop() || '';
-      const primeraFechaInicio = serviciosValidos.map(s => s.fechaInicio).sort()[0] || getToday();
-      const plataformaStr = serviciosValidos.map(s => s.plataforma).join(' + ');
+    const primeraCuenta = asignaciones[0];
+    const clienteData = {
+      nombre: venta.nombre,
+      telefono: venta.telefono,
+      correo: venta.correo,
+      estado: 'activo',
+      plataforma: plataformaStr,
+      propietarioId: user.uid,
+      usuarioEmail: user.email,
+      fechaVencimiento,
+      ...(primeraCuenta ? { cuentaId: primeraCuenta.cuentaId, perfilAsignado: primeraCuenta.perfilNombre || '' } : {}),
+    };
 
-      // precioVenta y costoServicio: se guardan por-pantalla para que Reportes
-      // (que calcula precioVenta * pantallas) muestre los totales correctos
-      const precioPorPantalla = totalPantallas > 0 ? Number(precioTotalCombo) / totalPantallas : 0;
-      const costoPorPantalla = totalPantallas > 0 ? Number(costoTotalCombo) / totalPantallas : 0;
+    const movimiento = {
+      tipo: 'Ingreso',
+      monto: Number(precioTotalCombo),
+      descripcion: `Venta combinada: ${plataformaStr}`,
+      fecha: serverTimestamp(),
+      propietarioId: user.uid,
+      usuarioEmail: user.email,
+    };
+    await registrarVenta(id, { venta: nuevaVenta, cliente: clienteData, movimiento, asignaciones });
 
-      // ── 0. Marcar perfiles en cuentas (antes de escribir cualquier cosa) ──
-      const cuentasAMarcar = new Map<string, Array<{ perfilNombre: string | null; perfilPin: string | null }>>();
-      for (const s of serviciosValidos) {
-        if (s.cuentaId) {
-          if (!cuentasAMarcar.has(s.cuentaId)) cuentasAMarcar.set(s.cuentaId, []);
-          cuentasAMarcar.get(s.cuentaId)!.push({ perfilNombre: s.perfilNombre, perfilPin: s.perfilPin });
-        }
-      }
-      const hoy = new Date().toISOString().split('T')[0];
-      for (const [cuentaId, perfilesAMarcar] of cuentasAMarcar) {
-        const cuentaRef = doc(db, 'cuentas', cuentaId);
-        const cuentaSnap = await getDoc(cuentaRef);
-        if (!cuentaSnap.exists()) {
-          console.warn(`Cuenta ${cuentaId} no existe, saltando asignación de perfil`);
-          continue;
-        }
-        const cuentaData = cuentaSnap.data();
-        const perfiles = [...(cuentaData.perfiles || [])] as Array<any>;
-        let modified = false;
-        for (const { perfilNombre } of perfilesAMarcar) {
-          if (!perfilNombre) {
-            // Cuenta completa: marcar TODOS los perfiles como asignados
-            for (let i = 0; i < perfiles.length; i++) {
-              if (perfiles[i].estado === 'disponible') {
-                perfiles[i] = { ...perfiles[i], estado: 'asignado', clienteNombre: venta.nombre.trim(), fechaAsignacion: hoy };
-                modified = true;
-              }
-            }
-            continue;
-          }
-          const idx = perfiles.findIndex((p: any) => p.nombre === perfilNombre);
-          if (idx === -1) {
-            console.warn(`Perfil "${perfilNombre}" no encontrado en cuenta ${cuentaId}, saltando`);
-            continue;
-          }
-          perfiles[idx] = {
-            ...perfiles[idx],
-            estado: 'asignado',
-            clienteNombre: venta.nombre.trim(),
-            fechaAsignacion: hoy,
-          };
-          modified = true;
-        }
-        if (!modified) continue;
-        const quedanDisponibles = perfiles.some((p: any) => p.estado === 'disponible');
-        await updateDoc(cuentaRef, {
-          perfiles,
-          ...(quedanDisponibles ? {} : { estado: 'asignada' as const }),
-          updatedAt: serverTimestamp(),
-        });
-      }
+    toast.success(`Venta combinada registrada (${cantServicios} servicios)`);
 
-      // UN solo doc — el combo es una sola venta
-      await addDoc(collection(db, 'ventas'), {
-        nombre: venta.nombre,
-        telefono: venta.telefono,
-        correo: '',
-        plataforma: plataformaStr,
-        pantallas: totalPantallas,
-        precioVenta: precioPorPantalla,
-        costoServicio: Number(costoTotalCombo),
-        utilidad: (totalPantallas * precioPorPantalla) - Number(costoTotalCombo),
-        fechaInicio: primeraFechaInicio,
-        diasServicio: maxDias,
-        fechaVenta: venta.fechaVenta,
-        perfil: '',
-        pinPerfil: '',
-        perfiles: [],
-        servicios: serviciosData,
-        pagado: venta.pagado,
-        saldoPendiente: venta.pagado ? 0 : Number(venta.saldoPendiente || 0),
-        fechaRegistro: serverTimestamp(),
-        fechaRegistroSistema: null,
-        propietarioId: user.uid!,
-        usuarioEmail: user.email!,
-        fechaVencimiento,
-      });
-
-      // Cliente
-      const clienteRef = doc(db, 'clientes', `${user.uid}_${venta.nombre}`);
-      const primeraCuenta = cuentasAMarcar.entries().next().value;
-      const clienteCuentaId = primeraCuenta ? primeraCuenta[0] : undefined;
-      const clientePerfil = primeraCuenta ? primeraCuenta[1][0]?.perfilNombre : undefined;
-      await setDoc(clienteRef, {
-        nombre: venta.nombre,
-        telefono: venta.telefono,
-        correo: venta.correo,
-        estado: 'activo',
-        plataforma: plataformaStr,
-        propietarioId: user.uid,
-        usuarioEmail: user.email,
-        fechaVencimiento,
-        ...(clienteCuentaId ? { cuentaId: clienteCuentaId, perfilAsignado: clientePerfil || '' } : {}),
-      }, { merge: true });
-
-      // Saldo pendiente
-      if (!venta.pagado) {
-        await updateDoc(clienteRef, {
-          saldoPendiente: increment(Number(venta.saldoPendiente)),
-        });
-      }
-
-      // Movimiento
-      await addDoc(collection(db, 'movimientos'), {
-        tipo: 'Ingreso',
-        monto: Number(precioTotalCombo),
-        descripcion: `Venta combinada: ${plataformaStr}`,
-        fecha: serverTimestamp(),
-        propietarioId: user.uid,
-        usuarioEmail: user.email,
-      });
-
-      toast.success(`Venta combinada registrada (${cantServicios} servicios)`);
-
-      // Reset
-      setVenta({
-        nombre: '', telefono: '', correo: '', contrasena: '', plataforma: '', pantallas: 1,
-        precioVenta: 0, costoServicio: 0, fechaInicio: '', diasServicio: '',
-        fechaVenta: getToday(), perfiles: [{ nombre: '', pin: '' }], pagado: true, saldoPendiente: '',
-      });
-      setServicios([crearServicioVacio()]);
-      setPrecioTotalCombo(0);
-      setCostoTotalCombo(0);
-
-    } catch (error) {
-      console.error('Error al registrar venta combinada:', error);
-      toast.error('Error al registrar la venta combinada. Inténtelo nuevamente.');
-    } finally {
-      setSubmitting(false);
-    }
+    // Reset
+    setVenta({
+      nombre: '', telefono: '', correo: '', contrasena: '', plataforma: '', pantallas: 1,
+      precioVenta: 0, costoServicio: 0, fechaInicio: '', diasServicio: '',
+      fechaVenta: getToday(), perfiles: [{ nombre: '', pin: '' }], pagado: true, saldoPendiente: '',
+    });
+    setServicios([crearServicioVacio()]);
+    setPrecioTotalCombo(0);
+    setCostoTotalCombo(0);
   };
 
   // ─── Main submit ───
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (modoCombinado) {
-      if (servicios.some(s => s.plataforma.trim())) {
-        await handleSubmitMulti();
-      } else {
-        toast.error('Completá al menos un servicio o desactivá el modo combinado.');
-      }
-    } else {
-      await handleSubmitSimple();
+    if (submissionInFlight.current) return;
+    if (!user) { toast.error('Error: Usuario no autenticado.'); return; }
+    if (modoCombinado && !servicios.some(s => s.plataforma.trim())) {
+      toast.error('Completá al menos un servicio o desactivá el modo combinado.');
+      return;
+    }
+    const error = modoCombinado ? validarMulti() : validarSimple();
+    if (error) { toast.error(error); return; }
+
+    const fingerprint = JSON.stringify([user.uid, venta, modoCombinado,
+      modoCombinado
+        ? [servicios, precioTotalCombo, costoTotalCombo]
+        : [cuentaId, perfilAsignado, perfilPinSeleccionado, costoPorPerfil, utilidad, moneda, tasa],
+    ]);
+    submissionInFlight.current = true;
+    setSubmitting(true);
+    try {
+      const id = await prepararEnvio(user.uid, fingerprint);
+      if (!id) return;
+      if (modoCombinado) await handleSubmitMulti(id);
+      else await handleSubmitSimple(id);
+      pendingSubmission.current = null;
+    } catch (error) {
+      console.error('Error al registrar la venta:', error);
+      toast.error(error instanceof InventarioVentaError ? error.message :
+        `Error al registrar la venta${modoCombinado ? ' combinada' : ''}. Inténtelo nuevamente.`);
+    } finally {
+      submissionInFlight.current = false;
+      setSubmitting(false);
     }
   };
 

@@ -6,12 +6,18 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 // MOCKS
 // ═══════════════════════════════════════════════════════════════
 
-const mockAddDoc = vi.fn((...args: any[]) => Promise.resolve({ id: 'new-venta-id' }));
-const mockSetDoc = vi.fn((...args: any[]) => Promise.resolve());
-const mockUpdateDoc = vi.fn((...args: any[]) => Promise.resolve());
+const mockSetDoc = vi.fn((...args: any[]) => {});
+const mockUpdateDoc = vi.fn((...args: any[]) => {});
+const mockTransactionGet = vi.fn(async (...args: any[]) => createDocSnapshot('', null, false));
+const mockTransaction = vi.fn(async (_db, callback) => callback({
+  get: mockTransactionGet,
+  set: mockSetDoc,
+  update: mockUpdateDoc,
+}));
 const mockGetDoc = vi.fn((...args: any[]) => undefined as any);
 const mockCollection = vi.fn((...args: any[]) => ({ _path: args[1] as string }));
 const mockDoc = vi.fn((...args: any[]) => ({
+  id: 'new-venta-id',
   _path: args[1] as string,
   _id: args[1] === 'clientes' ? (args.slice(2) as string[]).join('_') : args[2] as string,
 }));
@@ -25,9 +31,7 @@ vi.mock('../firebase', () => ({
 vi.mock('firebase/firestore', () => ({
   collection: (...args: any[]) => mockCollection(...args),
   doc: (...args: any[]) => mockDoc(...args),
-  addDoc: (...args: any[]) => mockAddDoc(...args),
-  setDoc: (...args: any[]) => mockSetDoc(...args),
-  updateDoc: (...args: any[]) => mockUpdateDoc(...args),
+  runTransaction: (db: unknown, callback: unknown) => mockTransaction(db, callback),
   getDoc: (...args: any[]) => mockGetDoc(...args),
   getDocs: (...args: any[]) => mockGetDocs(...args),
   query: (...args: any[]) => ({ _query: true, args }),
@@ -82,6 +86,7 @@ vi.mock('react-hot-toast', () => ({
 
 import toast from 'react-hot-toast';
 import VentasForm from './VentasForm';
+import { registrarVenta } from '../lib/registrarVenta';
 
 // ═══════════════════════════════════════════════════════════════
 // HELPERS
@@ -242,11 +247,8 @@ describe('VentasForm — Submit y Firestore', () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
-    // Mockeamos addDoc/resolves para que todas las promesas resuelvan
-    mockAddDoc.mockResolvedValue({ id: 'new-venta-id' });
-    mockSetDoc.mockResolvedValue(undefined);
-    mockUpdateDoc.mockResolvedValue(undefined);
     mockGetDoc.mockResolvedValue(createDocSnapshot('no-existe', null, false));
+    mockTransactionGet.mockResolvedValue(createDocSnapshot('no-existe', null, false));
 
     const renderResult = render(<VentasForm />);
     container = renderResult.container;
@@ -259,14 +261,12 @@ describe('VentasForm — Submit y Firestore', () => {
     await user.click(screen.getByRole('button', { name: /registrar venta/i }));
 
     await waitFor(() => {
-      // 2 addDoc: una para ventas, una para movimientos
-      expect(mockAddDoc).toHaveBeenCalledTimes(2);
-      // 1 setDoc: para clientes (con merge)
-      expect(mockSetDoc).toHaveBeenCalledTimes(1);
+      expect(mockTransaction).toHaveBeenCalledTimes(1);
+      expect(mockSetDoc).toHaveBeenCalledTimes(3);
     });
 
     // Verificar datos de la venta
-    const ventaCalls = mockAddDoc.mock.calls as Array<[unknown, Record<string, unknown>]>;
+    const ventaCalls = mockSetDoc.mock.calls as Array<[unknown, Record<string, unknown>]>;
     const ventaCall = ventaCalls.find(
       ([ref]) => (ref as { _path: string })._path === 'ventas',
     );
@@ -304,28 +304,163 @@ describe('VentasForm — Submit y Firestore', () => {
     await user.click(screen.getByRole('button', { name: /registrar venta/i }));
 
     await waitFor(() => {
-      expect(mockAddDoc).toHaveBeenCalledTimes(2);
-      expect(mockSetDoc).toHaveBeenCalledTimes(1);
-      // updateDoc debe haberse llamado para acumular saldo
-      expect(mockUpdateDoc).toHaveBeenCalledTimes(1);
+      expect(mockSetDoc).toHaveBeenCalledTimes(3);
+      expect(mockUpdateDoc).not.toHaveBeenCalled();
     });
 
-    // Verificar que updateDoc usa increment con el monto correcto
-    const updateCalls = mockUpdateDoc.mock.calls as Array<[unknown, Record<string, unknown>]>;
-    const updateCall = updateCalls[0]!;
-    expect((updateCall[0] as { _path: string })._path).toBe('clientes');
-    expect(updateCall[1]).toEqual({
-      saldoPendiente: { _methodName: 'increment', _value: 10000 },
-    });
+    expect(mockSetDoc).toHaveBeenCalledWith(
+      expect.objectContaining({ _path: 'clientes' }),
+      expect.objectContaining({ saldoPendiente: { _methodName: 'increment', _value: 10000 } }),
+      { merge: true },
+    );
 
     // Verificar saldoPendiente en la venta
-    const ventaCalls2 = mockAddDoc.mock.calls as Array<[unknown, Record<string, unknown>]>;
+    const ventaCalls2 = mockSetDoc.mock.calls as Array<[unknown, Record<string, unknown>]>;
     const ventaCall2 = ventaCalls2.find(
       ([ref]) => (ref as { _path: string })._path === 'ventas',
     );
     expect(ventaCall2).toBeDefined();
     expect(ventaCall2![1].pagado).toBe(false);
     expect(ventaCall2![1].saldoPendiente).toBe(10000);
+  });
+
+  it('bloquea envíos simultáneos y reutiliza la misma venta tras perder la respuesta del commit', async () => {
+    await fillRequiredFields(user, container);
+    const form = container.querySelector('form')!;
+    mockTransaction.mockImplementationOnce(async (_db, callback) => {
+      await callback({ get: mockTransactionGet, set: mockSetDoc, update: mockUpdateDoc });
+      throw new Error('Respuesta perdida');
+    });
+
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(
+      'Error al registrar la venta. Inténtelo nuevamente.',
+    ));
+    expect(mockTransaction).toHaveBeenCalledTimes(1);
+    const [ventaRef] = mockTransactionGet.mock.calls[0];
+
+    mockTransactionGet.mockResolvedValueOnce(createDocSnapshot(ventaRef._id, {}, true));
+    fireEvent.submit(form);
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Venta registrada correctamente'));
+    expect(mockTransactionGet).toHaveBeenLastCalledWith(ventaRef);
+    expect(mockSetDoc).toHaveBeenCalledTimes(3);
+    expect(mockDoc.mock.calls.filter(([arg]) => arg?._path === 'ventas')).toHaveLength(1);
+  });
+
+  it('registra dos servicios como una sola venta y un solo movimiento', async () => {
+    await user.click(screen.getByRole('button', { name: 'Combinado OFF' }));
+    await user.click(screen.getByRole('button', { name: 'Agregar otro servicio' }));
+    fireEvent.change(screen.getByPlaceholderText('Ej: Juan Pérez'), { target: { value: 'Cliente Test' } });
+    fireEvent.change(screen.getByPlaceholderText('Ej: +573104567890 o @usuario'), { target: { value: '+573001234567' } });
+    screen.getAllByPlaceholderText('Ej: Netflix, Disney+...').forEach((input, indice) => {
+      fireEvent.change(input, { target: { value: ['Netflix', 'Disney+'][indice] } });
+    });
+    container.querySelectorAll('input[type="date"]:not([name])').forEach(input => {
+      fireEvent.change(input, { target: { value: '2026-07-01' } });
+    });
+    screen.getAllByPlaceholderText('30').forEach(input => {
+      fireEvent.change(input, { target: { value: '30' } });
+    });
+    fireEvent.change(screen.getByPlaceholderText('Ej: 18'), { target: { value: '18000' } });
+    fireEvent.change(screen.getByPlaceholderText('Ej: 8'), { target: { value: '8000' } });
+    await user.click(screen.getByRole('button', { name: /registrar venta combinada/i }));
+
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Venta combinada registrada (2 servicios)'));
+    expect(mockTransaction).toHaveBeenCalledTimes(1);
+    expect(mockSetDoc).toHaveBeenCalledTimes(3);
+    expect(mockSetDoc).toHaveBeenCalledWith(
+      expect.objectContaining({ _path: 'ventas' }),
+      expect.objectContaining({ plataforma: 'Netflix + Disney+', pantallas: 2, precioVenta: 9000, costoServicio: 8000 }),
+    );
+    expect(mockSetDoc).toHaveBeenCalledWith(
+      expect.objectContaining({ _path: 'movimientos' }),
+      expect.objectContaining({ monto: 18000 }),
+    );
+  });
+});
+
+describe('registrarVenta — inventario transaccional', () => {
+  const venta = { nombre: 'Cliente Test', propietarioId: mockUser.uid, pagado: true, saldoPendiente: 0 };
+  const cliente = { nombre: venta.nombre };
+  const movimiento = { monto: 15000 };
+  const perfil = { nombre: 'Perfil 1', estado: 'disponible', pin: '0001' };
+  const cuenta = { propietarioId: mockUser.uid, estado: 'disponible', tipoVenta: 'perfiles', perfiles: [perfil] };
+  const snapshot = (data: Record<string, unknown>) => createDocSnapshot('', data);
+  const missing = createDocSnapshot('', null, false);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockTransactionGet.mockResolvedValue(missing);
+  });
+
+  it('no prepara ninguna escritura cuando falta una cuenta del combo', async () => {
+    mockTransactionGet.mockResolvedValueOnce(missing).mockResolvedValueOnce(snapshot(cuenta));
+
+    await expect(registrarVenta('combo', {
+      venta, cliente, movimiento,
+      asignaciones: [
+        { cuentaId: 'existente', perfilNombre: perfil.nombre },
+        { cuentaId: 'faltante', perfilNombre: null },
+      ],
+    })).rejects.toThrow('La cuenta seleccionada ya no está disponible.');
+    expect(mockUpdateDoc).not.toHaveBeenCalled();
+    expect(mockSetDoc).not.toHaveBeenCalled();
+  });
+
+  it('agrupa dos perfiles de una cuenta y reserva una cuenta completa sin perfiles', async () => {
+    mockTransactionGet.mockResolvedValueOnce(missing)
+      .mockResolvedValueOnce(snapshot({ ...cuenta, perfiles: [perfil, { ...perfil, nombre: 'Perfil 2' }] }))
+      .mockResolvedValueOnce(snapshot({ ...cuenta, tipoVenta: 'completa', perfiles: [] }));
+
+    await registrarVenta('combo', {
+      venta, cliente, movimiento,
+      asignaciones: [
+        { cuentaId: 'perfiles', perfilNombre: 'Perfil 1' },
+        { cuentaId: 'completa', perfilNombre: null },
+        { cuentaId: 'perfiles', perfilNombre: 'Perfil 2' },
+      ],
+    });
+
+    expect(mockTransactionGet).toHaveBeenCalledTimes(3);
+    expect(mockUpdateDoc).toHaveBeenCalledTimes(2);
+    expect(mockUpdateDoc).toHaveBeenCalledWith(
+      expect.objectContaining({ _id: 'perfiles' }),
+      expect.objectContaining({
+        estado: 'asignada',
+        perfiles: ['Perfil 1', 'Perfil 2'].map(nombre => expect.objectContaining({
+          nombre, estado: 'asignado', clienteNombre: venta.nombre,
+        })),
+      }),
+    );
+    expect(mockUpdateDoc).toHaveBeenCalledWith(
+      expect.objectContaining({ _id: 'completa' }),
+      expect.objectContaining({ estado: 'asignada', perfiles: [], clienteNombre: venta.nombre }),
+    );
+    expect(mockSetDoc).toHaveBeenCalledTimes(3);
+  });
+
+  it('rechaza una reserva existente y permite renovar el perfil legado del mismo cliente', async () => {
+    const perfilAsignado = snapshot({
+      ...cuenta,
+      estado: 'asignada',
+      perfiles: [{ ...perfil, estado: 'asignado', clienteNombre: venta.nombre }],
+    });
+    const asignacion = { cuentaId: 'perfiles', perfilNombre: perfil.nombre };
+    mockTransactionGet.mockResolvedValueOnce(missing).mockResolvedValueOnce(perfilAsignado);
+
+    await expect(registrarVenta('nueva', {
+      venta, cliente, movimiento, asignaciones: [asignacion],
+    })).rejects.toThrow('El perfil "Perfil 1" ya no está disponible.');
+    expect(mockUpdateDoc).not.toHaveBeenCalled();
+    expect(mockSetDoc).not.toHaveBeenCalled();
+
+    mockTransactionGet.mockResolvedValueOnce(missing).mockResolvedValueOnce(perfilAsignado);
+    await registrarVenta('renovacion', {
+      venta, cliente, movimiento, asignaciones: [{ ...asignacion, renovacion: true }],
+    });
+    expect(mockUpdateDoc).toHaveBeenCalledTimes(1);
+    expect(mockSetDoc).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -469,9 +604,7 @@ describe('VentasForm — Renovación con initialData', () => {
 describe('VentasForm — Cuota de Clientes PLG', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockAddDoc.mockResolvedValue({ id: 'new-venta-id' });
-    mockSetDoc.mockResolvedValue(undefined);
-    mockUpdateDoc.mockResolvedValue(undefined);
+    mockTransactionGet.mockResolvedValue(createDocSnapshot('no-existe', null, false));
   });
 
   it('rechaza el cliente #21 cuando un usuario Starter alcanza el límite de 20 clientes', async () => {
@@ -497,7 +630,7 @@ describe('VentasForm — Cuota de Clientes PLG', () => {
     });
 
     // NO debe escribir en Firestore
-    expect(mockAddDoc).not.toHaveBeenCalled();
+    expect(mockTransaction).not.toHaveBeenCalled();
     expect(mockSetDoc).not.toHaveBeenCalled();
   });
 
@@ -544,6 +677,6 @@ describe('VentasForm — Cuota de Clientes PLG', () => {
       expect(toast.success).toHaveBeenCalledWith('Venta registrada correctamente');
     });
 
-    expect(mockAddDoc).toHaveBeenCalled();
+    expect(mockTransaction).toHaveBeenCalled();
   });
 });

@@ -78,14 +78,32 @@ service cloud.firestore {
     // COLECCIÓN: ventas
     // ============================================
     match /ventas/{ventaId} {
-      // Lectura: Usuario puede leer sus propias ventas, admin puede leer todas
-      allow read: if isAuthenticated() && (
-        isAdmin() || 
+      function esIdDeEnvio() {
+        return ventaId.matches('^venta_.+_[A-Za-z0-9]{20}$');
+      }
+
+      function idDeEnvioEsDe(propietarioId) {
+        return esIdDeEnvio() &&
+          ventaId[0:ventaId.size() - 21] == 'venta_' + propietarioId;
+      }
+
+      // Los listados conservan el filtro de propietario.
+      allow list: if isAuthenticated() && (
+        isAdmin() ||
         resource.data.propietarioId == getUserId()
+      );
+
+      // La transacción distingue un primer envío de un reintento leyendo una sola venta.
+      allow get: if isAuthenticated() && (
+        (resource == null && idDeEnvioEsDe(getUserId())) ||
+        isAdmin() ||
+        (resource != null && resource.data.propietarioId == getUserId())
       );
       
       // Creación: Cualquier usuario autenticado puede crear ventas propias, o admin
       allow create: if isAuthenticated() && (
+        !esIdDeEnvio() || idDeEnvioEsDe(request.resource.data.propietarioId)
+      ) && (
         isAdmin() ||
         (
           request.resource.data.propietarioId == getUserId() &&
