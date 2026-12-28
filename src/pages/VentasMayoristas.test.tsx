@@ -1,7 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import VentasMayoristas from './VentasMayoristas';
+import ConsultaCodigos from './ConsultaCodigos';
 import { Timestamp } from 'firebase/firestore';
+
+const { mockPermisos } = vi.hoisted(() => ({ mockPermisos: vi.fn() }));
 
 vi.mock('../contexts/AuthContext', () => ({
   useAuth: () => ({
@@ -10,9 +13,7 @@ vi.mock('../contexts/AuthContext', () => ({
 }));
 
 vi.mock('../hooks/usePermisos', () => ({
-  default: () => ({
-    puedeGenerarTokens: true,
-  }),
+  default: mockPermisos,
 }));
 
 vi.mock('../hooks/useCuentas', () => ({
@@ -67,6 +68,18 @@ vi.mock('react-hot-toast', () => ({
 describe('VentasMayoristas', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockPermisos.mockReturnValue({ puedeGenerarTokens: true, loading: false, error: null });
+  });
+
+  it.each([VentasMayoristas, ConsultaCodigos])('separates loading and failed access checks in $name', (Page) => {
+    mockPermisos.mockReturnValue({ puedeGenerarTokens: false, loading: true, error: null });
+    const { rerender } = render(<Page />);
+    expect(screen.getByRole('status').textContent).toContain('Verificando acceso');
+
+    mockPermisos.mockReturnValue({ puedeGenerarTokens: false, loading: false, error: 'permission-denied' });
+    rerender(<Page />);
+    expect(screen.getByRole('alert').textContent).toContain('No pudimos verificar tu plan.');
+    expect(screen.getByRole('button', { name: 'Volver a intentar' })).toBeTruthy();
   });
 
   it('renders header, metrics and tabs', () => {

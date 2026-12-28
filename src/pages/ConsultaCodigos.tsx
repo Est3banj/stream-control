@@ -3,6 +3,7 @@ import { useAuth } from '../contexts/AuthContext';
 import useCuentas from '../hooks/useCuentas';
 import usePermisos from '../hooks/usePermisos';
 import FeatureBlocked from '../components/FeatureBlocked';
+import LoadingScreen from '../components/LoadingScreen';
 import { callFunction } from '../lib/apiClient';
 import { Copy, Loader2, AlertCircle, Monitor, ExternalLink } from 'lucide-react';
 import { CASE_LABELS } from '../components/CasoSelector';
@@ -65,7 +66,7 @@ export default function ConsultaCodigos() {
     }
   };
 
-  if (!permisos.puedeGenerarTokens) {
+  if (permisos.loading || permisos.error || !permisos.puedeGenerarTokens) {
     return (
       <div className="space-y-6 animate-fade-in text-slate-100">
         <div className="mb-6">
@@ -74,11 +75,22 @@ export default function ConsultaCodigos() {
           </h1>
           <p className="text-slate-400">Consultá códigos de verificación al instante</p>
         </div>
-        <FeatureBlocked
-          feature="Consulta de Códigos"
-          description="Consultá códigos de verificación de tus cuentas de streaming al instante."
-          plan="Enterprise"
-        />
+        {permisos.loading ? (
+          <div role="status"><LoadingScreen mensaje="Verificando acceso a Consulta de Códigos..." /></div>
+        ) : permisos.error ? (
+          <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-red-200">
+            <p role="alert">No pudimos verificar tu plan.</p>
+            <button type="button" className="mt-2 font-semibold underline" onClick={() => window.location.reload()}>
+              Volver a intentar
+            </button>
+          </div>
+        ) : (
+          <FeatureBlocked
+            feature="Consulta de Códigos"
+            description="Consultá códigos de verificación de tus cuentas de streaming al instante."
+            plan="Enterprise"
+          />
+        )}
       </div>
     );
   }

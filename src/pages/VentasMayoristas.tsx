@@ -5,6 +5,7 @@ import useClientes from '../hooks/useClientes';
 import useTokens, { revocarToken, reactivarToken } from '../hooks/useTokens';
 import usePermisos from '../hooks/usePermisos';
 import FeatureBlocked from '../components/FeatureBlocked';
+import LoadingScreen from '../components/LoadingScreen';
 import { callFunction } from '../lib/apiClient';
 import { useMoneda } from '../hooks/useMoneda';
 import {
@@ -123,7 +124,7 @@ export default function VentasMayoristas() {
     toast.success('Link copiado al portapapeles');
   };
 
-  if (!permisos.puedeGenerarTokens) {
+  if (permisos.loading || permisos.error || !permisos.puedeGenerarTokens) {
     return (
       <div className="space-y-6 animate-fade-in text-slate-100">
         <div className="mb-6">
@@ -132,11 +133,22 @@ export default function VentasMayoristas() {
           </h1>
           <p className="text-slate-400">Gestión de accesos y links para revendedores</p>
         </div>
-        <FeatureBlocked
-          feature="Ventas Mayoristas"
-          description="Generá links de consulta y gestioná accesos por lotes para revendedores y sub-distribuidores."
-          plan="Enterprise"
-        />
+        {permisos.loading ? (
+          <div role="status"><LoadingScreen mensaje="Verificando acceso a Ventas Mayoristas..." /></div>
+        ) : permisos.error ? (
+          <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-red-200">
+            <p role="alert">No pudimos verificar tu plan.</p>
+            <button type="button" className="mt-2 font-semibold underline" onClick={() => window.location.reload()}>
+              Volver a intentar
+            </button>
+          </div>
+        ) : (
+          <FeatureBlocked
+            feature="Ventas Mayoristas"
+            description="Generá links de consulta y gestioná accesos por lotes para revendedores y sub-distribuidores."
+            plan="Enterprise"
+          />
+        )}
       </div>
     );
   }

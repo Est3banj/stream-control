@@ -38,6 +38,21 @@ describe('usePermisos — PLG Tier Logic and Quotas', () => {
   });
 
   describe('Self-registered user without subscription (Default Starter)', () => {
+    it('reports a listener failure without using stale Enterprise data or reporting Starter', () => {
+      mockUseSuscripciones.mockReturnValue({
+        suscripciones: [{ planNombre: 'Enterprise', estado: 'activa' }],
+        loading: false,
+        error: 'permission-denied',
+      });
+      const { result } = renderHook(() => usePermisos({ uid: 'user' }));
+      expect(result.current).toMatchObject({
+        planNombre: null,
+        loading: false,
+        error: 'permission-denied',
+        puedeGenerarTokens: false,
+      });
+    });
+
     it('returns full Starter permissions (20 clients, 5 accounts, dashboard unlocked)', () => {
       mockUseSuscripciones.mockReturnValue({
         suscripciones: [],

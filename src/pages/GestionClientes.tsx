@@ -737,7 +737,7 @@ export default function GestionClientes() {
                             {
                               label: 'Renovar',
                               icon: <RefreshCw size={16} />,
-                              onClick: () => navigate('/ventas', { state: { cliente: c } }),
+                              onClick: () => navigate('/ventas', { state: { clienteId: c.id } }),
                             },
                             {
                               label: 'Generar ticket',

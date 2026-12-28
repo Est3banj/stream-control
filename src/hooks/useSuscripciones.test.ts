@@ -1,4 +1,4 @@
-import { renderHook, waitFor } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -192,5 +192,21 @@ describe('useSuscripciones', () => {
     expect(result.current.suscripciones).toEqual([]);
     expect(result.current.loading).toBe(false);
     expect(result.current.error).toBeNull();
+  });
+
+  it('drops data and ignores old callbacks when the same user changes scope', () => {
+    mockOnSnapshot.mockImplementation(() => vi.fn());
+    const { result, rerender } = renderHook(({ user }) => useSuscripciones(user), {
+      initialProps: { user: mockUser },
+    });
+    const oldSnapshot = mockOnSnapshot.mock.calls[0][1];
+    const data = createQuerySnapshot([createDocSnapshot('sub1', { planNombre: 'Enterprise' })]);
+    act(() => oldSnapshot(data));
+    expect(result.current.suscripciones).toHaveLength(1);
+
+    rerender({ user: { ...mockUser, rol: 'usuario' } });
+    act(() => oldSnapshot(data));
+    expect(result.current).toEqual({ suscripciones: [], loading: true, error: null });
+    expect(mockOnSnapshot).toHaveBeenCalledTimes(2);
   });
 });

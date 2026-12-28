@@ -68,9 +68,12 @@ export const PLAN_FEATURES: Record<string, Partial<Permisos>> = {
   },
 };
 
-const DEFAULT_PERMISOS: Permisos = {
+type EstadoPermisos = Permisos & { error: string | null };
+
+const DEFAULT_PERMISOS: EstadoPermisos = {
   planNombre: null,
   loading: true,
+  error: null,
   clienteLimit: 20,
   cuentaLimit: 5,
   puedeUsarTelegram: false,
@@ -98,13 +101,9 @@ export function detectarFamilia(nombre: string): string {
 
 export default function usePermisos(
   user: { uid?: string; rol?: string } | null
-): Permisos {
-  const { suscripciones, loading, error } = useSuscripciones(user);
+): EstadoPermisos {
   const isAdmin = user?.rol === 'admin';
-
-  if (import.meta.env.DEV && error) {
-    console.warn('[usePermisos] Error en listener de suscripciones:', error);
-  }
+  const { suscripciones, loading, error } = useSuscripciones(isAdmin ? null : user);
 
   return useMemo(() => {
     // Admin no tiene restricciones
@@ -115,6 +114,7 @@ export default function usePermisos(
       return {
         planNombre: 'Admin',
         loading: false,
+        error: null,
         clienteLimit: Infinity,
         cuentaLimit: Infinity,
         puedeUsarTelegram: true,
@@ -129,6 +129,7 @@ export default function usePermisos(
     }
 
     if (loading) return DEFAULT_PERMISOS;
+    if (error) return { ...DEFAULT_PERMISOS, loading: false, error };
     if (!user?.uid) return { ...DEFAULT_PERMISOS, loading: false };
 
     // Buscar suscripción activa del usuario
@@ -158,6 +159,7 @@ export default function usePermisos(
     return {
       planNombre: activa.planNombre,
       loading: false,
+      error: null,
       clienteLimit: features.clienteLimit ?? Infinity,
       cuentaLimit: features.cuentaLimit ?? Infinity,
       puedeUsarTelegram: features.puedeUsarTelegram ?? false,
@@ -169,5 +171,5 @@ export default function usePermisos(
       puedeGestionarCuentas: features.puedeGestionarCuentas ?? false,
       puedeGenerarTokens: features.puedeGenerarTokens ?? false,
     };
-  }, [user, suscripciones, loading, isAdmin]);
+  }, [user, suscripciones, loading, error, isAdmin]);
 }
