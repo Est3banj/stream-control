@@ -337,55 +337,23 @@ export async function enviarCorreoRecuperacion(req: AuthedReq): Promise<unknown>
 // ─────────────────────────────────────────────────────────────────────────
 
 export async function notificarPasswordReseteado(req: AuthedReq): Promise<unknown> {
-  const { email, nombre } = dataOf(req);
-  if (!email) {
+  const { email } = dataOf(req);
+  if (typeof email !== 'string' || !email.trim()) {
     throw new APIError('invalid-argument', 'Email es requerido');
   }
 
-  const cleanEmail = String(email).trim().toLowerCase();
-  let userName = (typeof nombre === 'string' && nombre.trim()) ? nombre.trim() : '';
-
-  if (!userName) {
-    try {
-      const usersSnap = await db
-        .collection('usuarios')
-        .where('correo', '==', cleanEmail)
-        .limit(1)
-        .get();
-
-      if (!usersSnap.empty) {
-        userName = (usersSnap.docs[0].data().nombre as string) || '';
-      } else {
-        const usersSnapEmail = await db
-          .collection('usuarios')
-          .where('email', '==', cleanEmail)
-          .limit(1)
-          .get();
-        if (!usersSnapEmail.empty) {
-          userName = (usersSnapEmail.docs[0].data().nombre as string) || '';
-        }
-      }
-
-      if (!userName) {
-        try {
-          const admin = getAdmin();
-          const userRecord = await admin.auth().getUserByEmail(cleanEmail);
-          if (userRecord?.displayName) {
-            userName = userRecord.displayName;
-          }
-        } catch {
-          // ignore
-        }
-      }
-    } catch (e) {
-      console.warn('⚠️ Error searching user name for password reset notification:', e);
-    }
-  }
-
+  // El reset termina sin sesión; el correo del navegador solo identifica la cuenta.
   try {
-    await sendPasswordChangedEmail(cleanEmail, userName || 'Usuario');
+    const user = await getAdmin().auth().getUserByEmail(email.trim().toLowerCase());
+    if (user.email && !user.disabled) {
+      await sendPasswordChangedEmail(user.email, 'Usuario');
+    }
     return { success: true };
-  } catch (error) {
+  } catch (error: unknown) {
+    const code = (error as { code?: string } | null)?.code;
+    if (code === 'auth/user-not-found' || code === 'auth/invalid-email') {
+      return { success: true };
+    }
     console.error('❌ Error sending password changed notification email:', error);
     throw new APIError('internal', 'Error al enviar la notificación de cambio de contraseña');
   }

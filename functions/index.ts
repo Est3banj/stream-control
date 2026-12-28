@@ -452,7 +452,7 @@ export const desvincularTelegram = onCall(
     }
   });
 
-// Sobrescribe el trigger ya desplegado; la API autenticada es la única que envía.
+// Guard en el código histórico. Para retirar la función activa, ver functions/README.md.
 export const onNotificacionEmail = onDocumentCreated('notificacionesEmail/{docId}', () => {});
 
 /**

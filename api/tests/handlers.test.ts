@@ -498,7 +498,8 @@ describe('enviarCorreoRecuperacion / enviarCorreoVerificacion (none + rate-limit
 });
 
 describe('notificarPasswordReseteado (none + rate-limit en registry)', () => {
-  it('envía notificación de contraseña cambiada con nombre provisto', async () => {
+  it('envía sin bearer al correo canónico sin usar el nombre provisto', async () => {
+    backend.auth.getUserByEmail.mockResolvedValue({ email: 'Carlos@example.com' });
     const res = await request(app)
       .post('/api/notificarPasswordReseteado')
       .send({ data: { email: 'carlos@example.com', nombre: 'Carlos' } });
@@ -507,12 +508,14 @@ describe('notificarPasswordReseteado (none + rate-limit en registry)', () => {
     expect(res.body.result).toEqual({ success: true });
     expect(emailMocks.sendMail).toHaveBeenCalledTimes(1);
     const call = emailMocks.sendMail.mock.calls[0]?.[0] as { to?: string; html?: string; subject?: string } | undefined;
-    expect(call?.to).toBe('carlos@example.com');
+    expect(backend.auth.getUserByEmail).toHaveBeenCalledWith('carlos@example.com');
+    expect(call?.to).toBe('Carlos@example.com');
     expect(call?.subject).toContain('Tu contraseña fue cambiada');
-    expect(call?.html).toContain('Carlos');
+    expect(call?.html).not.toContain('Carlos');
   });
 
-  it('busca nombre en Firestore si no se pasa nombre explícito', async () => {
+  it('devuelve éxito sin enviar si el destinatario solo figura en Firestore', async () => {
+    backend.auth.getUserByEmail.mockRejectedValue({ code: 'auth/user-not-found' });
     backend.seed('usuarios', 'uid-carlos', { nombre: 'Carlos Firestore', correo: 'carlos@example.com' });
 
     const res = await request(app)
@@ -521,9 +524,18 @@ describe('notificarPasswordReseteado (none + rate-limit en registry)', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.result).toEqual({ success: true });
-    expect(emailMocks.sendMail).toHaveBeenCalledTimes(1);
-    const call = emailMocks.sendMail.mock.calls[0]?.[0] as { to?: string; html?: string } | undefined;
-    expect(call?.html).toContain('Carlos Firestore');
+    expect(emailMocks.sendMail).not.toHaveBeenCalled();
+  });
+
+  it('devuelve éxito sin enviar si la cuenta está deshabilitada', async () => {
+    backend.auth.getUserByEmail.mockResolvedValue({ email: 'carlos@example.com', disabled: true });
+
+    const res = await request(app)
+      .post('/api/notificarPasswordReseteado')
+      .send({ data: { email: 'carlos@example.com' } });
+
+    expect(res.body.result).toEqual({ success: true });
+    expect(emailMocks.sendMail).not.toHaveBeenCalled();
   });
 
   it('notificarPasswordReseteado sin email → 400 invalid-argument', async () => {
