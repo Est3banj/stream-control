@@ -1,6 +1,6 @@
 import { useCallback, useSyncExternalStore } from 'react';
 import { db } from '../firebase';
-import { collection, query, where, addDoc, doc, updateDoc, getDocs, onSnapshot, serverTimestamp, type QuerySnapshot, type DocumentData } from 'firebase/firestore';
+import { collection, query, where, doc, updateDoc, getDocsFromServer, onSnapshot, runTransaction, serverTimestamp, type QuerySnapshot, type DocumentData, type Transaction } from 'firebase/firestore';
 import type { UseSuscripcionesReturn } from '../types/hooks';
 import type { Suscripcion, CreateSuscripcionInput, UpdateSuscripcionInput } from '../types/suscripcion';
 
@@ -54,31 +54,65 @@ function subscribeToScope(scope: string, uid: string, isAdmin: boolean, notify: 
   };
 }
 
-export async function crearSuscripcion(data: CreateSuscripcionInput): Promise<string> {
-  const duplicateQuery = query(
+async function reservarSuscripcionActiva(
+  transaction: Transaction,
+  usuarioId: string,
+  suscripcionId: string | null,
+): Promise<void> {
+  const activaRef = doc(db, 'suscripcionesActivas', usuarioId);
+  // Leer antes de consultar: un cambio en el puntero obliga a repetir la consulta.
+  await transaction.get(activaRef);
+  const activas = await getDocsFromServer(query(
     collection(db, 'suscripciones'),
-    where('usuarioId', '==', data.usuarioId),
+    where('usuarioId', '==', usuarioId),
     where('estado', '==', 'activa'),
-  );
-  const duplicateSnapshot = await getDocs(duplicateQuery);
+  ));
 
-  if (!duplicateSnapshot.empty) {
+  if (!activas.empty) {
     throw new Error('El usuario ya tiene una suscripción activa');
   }
 
-  const docRef = await addDoc(collection(db, 'suscripciones'), {
-    ...data,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+  if (suscripcionId !== null) {
+    transaction.set(activaRef, { suscripcionId });
+  }
+}
+
+export async function crearSuscripcion(data: CreateSuscripcionInput): Promise<string> {
+  const docRef = doc(collection(db, 'suscripciones'));
+  await runTransaction(db, async (transaction) => {
+    await reservarSuscripcionActiva(
+      transaction,
+      data.usuarioId,
+      data.estado === 'activa' ? docRef.id : null,
+    );
+    transaction.set(docRef, {
+      ...data,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
   });
 
   return docRef.id;
 }
 
 export async function actualizarSuscripcion(id: string, data: UpdateSuscripcionInput): Promise<void> {
-  await updateDoc(doc(db, 'suscripciones', id), {
-    ...data,
-    updatedAt: serverTimestamp(),
+  const docRef = doc(db, 'suscripciones', id);
+  const changes = { ...data, updatedAt: serverTimestamp() };
+  if (data.estado !== 'activa') {
+    await updateDoc(docRef, changes);
+    return;
+  }
+
+  await runTransaction(db, async (transaction) => {
+    const subscription = await transaction.get(docRef);
+    if (!subscription.exists()) {
+      throw new Error('No se encontró la suscripción');
+    }
+    const { usuarioId, estado } = subscription.data();
+    if (estado !== 'activa') {
+      await reservarSuscripcionActiva(transaction, usuarioId, id);
+    }
+    transaction.update(docRef, changes);
   });
 }
 

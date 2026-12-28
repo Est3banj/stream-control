@@ -4,11 +4,18 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyFn = (...args: any[]) => any;
 const mockOnSnapshot = vi.fn<AnyFn>();
-const mockAddDoc = vi.fn<AnyFn>();
+const mockRunTransaction = vi.fn<AnyFn>();
+const mockTransactionGet = vi.fn<AnyFn>();
+const mockTransactionSet = vi.fn<AnyFn>();
+const mockTransactionUpdate = vi.fn<AnyFn>();
 const mockUpdateDoc = vi.fn<AnyFn>();
 const mockGetDocs = vi.fn<AnyFn>();
 const mockCollection = vi.fn<AnyFn>().mockImplementation((_db: unknown, path: string) => ({ _path: path }));
-const mockDoc = vi.fn<AnyFn>().mockImplementation((_db: unknown, path: string, ...ids: string[]) => ({ _path: path, _id: ids.join('_') }));
+const mockDoc = vi.fn<AnyFn>().mockImplementation((parent: { _path?: string }, path?: string, id?: string) => ({
+  _path: parent._path ?? path,
+  _id: id ?? 'new-susc-id',
+  id: id ?? 'new-susc-id',
+}));
 const mockQuery = vi.fn<AnyFn>();
 const mockWhere = vi.fn<AnyFn>();
 
@@ -21,9 +28,9 @@ vi.mock('firebase/firestore', () => ({
   doc: (...args: any[]) => mockDoc(...args),
   query: (...args: any[]) => mockQuery(...args),
   where: (...args: any[]) => mockWhere(...args),
-  addDoc: (...args: any[]) => mockAddDoc(...args),
+  runTransaction: (...args: any[]) => mockRunTransaction(...args),
   updateDoc: (...args: any[]) => mockUpdateDoc(...args),
-  getDocs: (...args: any[]) => mockGetDocs(...args),
+  getDocsFromServer: (...args: any[]) => mockGetDocs(...args),
   onSnapshot: (...args: any[]) => mockOnSnapshot(...args),
   serverTimestamp: () => ({ _methodName: 'serverTimestamp' }),
 }));
@@ -37,6 +44,17 @@ function createQuerySnapshot<T>(docs: T[]) {
 }
 
 const mockTimestamp = { seconds: 1000, nanoseconds: 0 };
+const suscData = {
+  usuarioId: 'user1',
+  usuarioNombre: 'User 1',
+  planId: 'plan1',
+  planNombre: 'Premium',
+  fechaInicio: mockTimestamp,
+  fechaFin: mockTimestamp,
+  estado: 'activa' as const,
+  pagoEstado: 'pendiente' as const,
+  monto: 29900,
+};
 
 describe('useSuscripciones', () => {
   let useSuscripciones: (user: { uid?: string; rol?: string } | null) => {
@@ -51,6 +69,12 @@ describe('useSuscripciones', () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    mockRunTransaction.mockImplementation(async (_db, callback) => callback({
+      get: mockTransactionGet,
+      set: mockTransactionSet,
+      update: mockTransactionUpdate,
+    }));
+    mockTransactionGet.mockResolvedValue({ exists: () => false });
     vi.resetModules();
     const mod = await import('./useSuscripciones');
     useSuscripciones = mod.default;
@@ -90,27 +114,21 @@ describe('useSuscripciones', () => {
     expect(result.current.loading).toBe(false);
   });
 
-  it('crearSuscripcion calls addDoc and returns the new id', async () => {
+  it('creates the subscription and its per-user pointer in one transaction', async () => {
     mockGetDocs.mockResolvedValue(createQuerySnapshot([]));
-    mockAddDoc.mockResolvedValue({ id: 'new-susc-id' });
-
-    const suscData = {
-      usuarioId: 'user1',
-      usuarioNombre: 'User 1',
-      planId: 'plan1',
-      planNombre: 'Premium',
-      fechaInicio: mockTimestamp,
-      fechaFin: mockTimestamp,
-      estado: 'activa' as const,
-      pagoEstado: 'pendiente' as const,
-      monto: 29900,
-    };
 
     const id = await crearSuscripcion(suscData);
 
     expect(mockGetDocs).toHaveBeenCalledTimes(1);
-    expect(mockAddDoc).toHaveBeenCalledTimes(1);
-    expect(mockAddDoc).toHaveBeenCalledWith(expect.anything(), {
+    expect(mockTransactionGet).toHaveBeenCalledWith(expect.objectContaining({
+      _path: 'suscripcionesActivas', id: 'user1',
+    }));
+    expect(mockTransactionSet).toHaveBeenCalledWith(expect.objectContaining({
+      _path: 'suscripcionesActivas', id: 'user1',
+    }), { suscripcionId: 'new-susc-id' });
+    expect(mockTransactionSet).toHaveBeenCalledWith(expect.objectContaining({
+      _path: 'suscripciones', id: 'new-susc-id',
+    }), {
       ...suscData,
       createdAt: { _methodName: 'serverTimestamp' },
       updatedAt: { _methodName: 'serverTimestamp' },
@@ -125,21 +143,69 @@ describe('useSuscripciones', () => {
       createQuerySnapshot([createDocSnapshot('existing', { usuarioId: 'user1', estado: 'activa' })]),
     );
 
-    await expect(
-      crearSuscripcion({
-        usuarioId: 'user1',
-        usuarioNombre: 'User 1',
-        planId: 'plan1',
-        planNombre: 'Premium',
-        fechaInicio: mockTimestamp,
-        fechaFin: mockTimestamp,
-        estado: 'activa',
-        pagoEstado: 'pendiente',
-        monto: 29900,
-      }),
-    ).rejects.toThrow('El usuario ya tiene una suscripción activa');
+    await expect(crearSuscripcion(suscData)).rejects.toThrow('El usuario ya tiene una suscripción activa');
 
-    expect(mockAddDoc).not.toHaveBeenCalled();
+    expect(mockTransactionSet).not.toHaveBeenCalled();
+  });
+
+  it('rejects a retried create after another admin commits an active subscription', async () => {
+    mockGetDocs
+      .mockResolvedValueOnce(createQuerySnapshot([]))
+      .mockResolvedValueOnce(createQuerySnapshot([
+        createDocSnapshot('winner', { usuarioId: 'user1', estado: 'activa' }),
+      ]));
+    mockRunTransaction.mockImplementationOnce(async (_db, callback) => {
+      const transaction = { get: mockTransactionGet, set: mockTransactionSet };
+      await callback(transaction);
+      return callback(transaction);
+    });
+
+    await expect(crearSuscripcion(suscData)).rejects.toThrow('El usuario ya tiene una suscripción activa');
+
+    expect(mockTransactionGet).toHaveBeenCalledTimes(2);
+    expect(mockTransactionSet).toHaveBeenCalledTimes(2);
+  });
+
+  it('reactivates the existing ID when no other subscription is active', async () => {
+    mockTransactionGet.mockResolvedValueOnce(
+      createDocSnapshot('sub-1', { usuarioId: 'user1', estado: 'expirada' }),
+    );
+    mockGetDocs.mockResolvedValue(createQuerySnapshot([]));
+
+    await actualizarSuscripcion('sub-1', { estado: 'activa' });
+
+    expect(mockTransactionSet).toHaveBeenCalledWith(expect.objectContaining({
+      _path: 'suscripcionesActivas', id: 'user1',
+    }), { suscripcionId: 'sub-1' });
+    expect(mockTransactionUpdate).toHaveBeenCalledWith(expect.objectContaining({
+      _path: 'suscripciones', id: 'sub-1',
+    }), { estado: 'activa', updatedAt: { _methodName: 'serverTimestamp' } });
+  });
+
+  it('rejects reactivation if another subscription is already active', async () => {
+    mockTransactionGet.mockResolvedValueOnce(
+      createDocSnapshot('sub-1', { usuarioId: 'user1', estado: 'expirada' }),
+    );
+    mockGetDocs.mockResolvedValue(createQuerySnapshot([
+      createDocSnapshot('sub-2', { usuarioId: 'user1', estado: 'activa' }),
+    ]));
+
+    await expect(actualizarSuscripcion('sub-1', { estado: 'activa' }))
+      .rejects.toThrow('El usuario ya tiene una suscripción activa');
+    expect(mockTransactionUpdate).not.toHaveBeenCalled();
+    expect(mockTransactionSet).not.toHaveBeenCalled();
+  });
+
+  it('renews an already-active legacy record without requiring a pointer', async () => {
+    mockTransactionGet.mockResolvedValueOnce(
+      createDocSnapshot('sub-1', { usuarioId: 'user1', estado: 'activa' }),
+    );
+
+    await actualizarSuscripcion('sub-1', { estado: 'activa', pagoEstado: 'pagado' });
+
+    expect(mockTransactionUpdate).toHaveBeenCalledTimes(1);
+    expect(mockGetDocs).not.toHaveBeenCalled();
+    expect(mockTransactionSet).not.toHaveBeenCalled();
   });
 
   it('actualizarSuscripcion calls updateDoc', async () => {

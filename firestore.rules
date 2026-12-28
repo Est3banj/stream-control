@@ -247,12 +247,46 @@ service cloud.firestore {
     // ============================================
     // COLECCIÓN: suscripciones
     // ============================================
+    function tienePunteroSuscripcionActiva(usuarioId, suscripcionId) {
+      return getAfter(/databases/$(database)/documents/suscripcionesActivas/$(usuarioId))
+        .data.suscripcionId == suscripcionId;
+    }
+
     match /suscripciones/{suscripcionId} {
       allow read: if isAuthenticated() && (
         isAdmin() || 
         (resource != null && resource.data.usuarioId == getUserId())
       );
-      allow write: if isAdmin();
+      allow create: if isAdmin() && (
+        request.resource.data.get('estado', null) != 'activa' ||
+        tienePunteroSuscripcionActiva(request.resource.data.usuarioId, suscripcionId)
+      );
+      allow update: if isAdmin() &&
+        request.resource.data.get('usuarioId', null) == resource.data.get('usuarioId', null) && (
+          request.resource.data.get('estado', null) != 'activa' ||
+          resource.data.get('estado', null) == 'activa' ||
+          tienePunteroSuscripcionActiva(request.resource.data.usuarioId, suscripcionId)
+        );
+      allow delete: if isAdmin();
+    }
+
+    match /suscripcionesActivas/{usuarioId} {
+      function apuntaASuscripcionActiva() {
+        let suscripcionId = request.resource.data.suscripcionId;
+        let suscripcion = getAfter(/databases/$(database)/documents/suscripciones/$(suscripcionId));
+        return suscripcion.data.usuarioId == usuarioId && suscripcion.data.estado == 'activa';
+      }
+
+      function sePuedeReemplazarPuntero() {
+        let anterior = resource.data.suscripcionId;
+        let ruta = /databases/$(database)/documents/suscripciones/$(anterior);
+        return anterior == request.resource.data.suscripcionId ||
+          !exists(ruta) || get(ruta).data.get('estado', null) != 'activa';
+      }
+
+      allow get: if isAdmin();
+      allow create: if isAdmin() && apuntaASuscripcionActiva();
+      allow update: if isAdmin() && sePuedeReemplazarPuntero() && apuntaASuscripcionActiva();
     }
     
     // ============================================
