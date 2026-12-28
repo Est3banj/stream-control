@@ -210,7 +210,9 @@ describe('desasignarPerfil (bearer)', () => {
 
   it('desasigna y limpia cliente + cuenta', async () => {
     seedCuenta();
-    backend.seed('clientes', 'cl-1', { nombre: 'Ana', cuentaId: 'c1', perfilAsignado: 'netflix1' });
+    backend.seed('clientes', 'cl-1', {
+      nombre: 'Ana', propietarioId: 'uid-1', cuentaId: 'c1', perfilAsignado: 'netflix1',
+    });
 
     const res = await request(app)
       .post('/api/desasignarPerfil')
@@ -230,6 +232,21 @@ describe('desasignarPerfil (bearer)', () => {
     const cliente = backend.getData('clientes', 'cl-1')!;
     expect(cliente.cuentaId).toBeUndefined();
     expect(cliente.perfilAsignado).toBeUndefined();
+  });
+
+  it('acepta el nombre histórico del perfil cuando se renombró al cliente', async () => {
+    seedCuenta();
+    backend.seed('clientes', 'uid-1_Ana', {
+      nombre: 'Ana María', propietarioId: 'uid-1', cuentaId: 'c1', perfilAsignado: 'netflix1',
+    });
+
+    const res = await request(app)
+      .post('/api/desasignarPerfil')
+      .set('Authorization', `Bearer ${TK}`)
+      .send({ data: { clienteId: 'uid-1_Ana', cuentaId: 'c1', perfilNombre: 'netflix1' } });
+
+    expect(res.status).toBe(200);
+    expect(backend.getData('clientes', 'uid-1_Ana')?.cuentaId).toBeUndefined();
   });
 
   it('cuenta de otro propietario → 403', async () => {

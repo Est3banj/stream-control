@@ -11,7 +11,7 @@
 import type { Response } from 'express';
 import { APIError } from './errors.js';
 import { getAdmin, getDb } from './firebase.js';
-import { desasignarPerfil as desasignarPerfilCore } from './desasignar.js';
+import { desasignarPerfil as desasignarPerfilCore, esIdDocumento } from './desasignar.js';
 import { APP_URL } from './config.js';
 import {
   sendBroadcastEmail,
@@ -183,28 +183,15 @@ export async function desasignarPerfil(req: AuthedReq): Promise<unknown> {
   const uid = req.auth.uid;
   const { clienteId, cuentaId, perfilNombre } = dataOf(req);
 
-  if (!clienteId || !cuentaId || !perfilNombre) {
+  if (!esIdDocumento(clienteId) || !esIdDocumento(cuentaId) ||
+      typeof perfilNombre !== 'string' || !perfilNombre.trim()) {
     throw new APIError(
       'invalid-argument',
-      'Faltan campos requeridos: clienteId, cuentaId, perfilNombre'
+      'Campos inválidos: clienteId, cuentaId, perfilNombre'
     );
   }
 
-  // Verificar que la cuenta pertenece al usuario
-  const cuentaSnap = await db.collection('cuentas').doc(cuentaId as string).get();
-  if (!cuentaSnap.exists) {
-    throw new APIError('not-found', 'La cuenta no existe');
-  }
-  const cuenta = cuentaSnap.data()!;
-  if (cuenta.propietarioId !== uid) {
-    throw new APIError('permission-denied', 'No tienes permisos sobre esta cuenta');
-  }
-
-  const result = await desasignarPerfilCore(clienteId as string, cuentaId as string, perfilNombre as string);
-
-  if (!result.success) {
-    throw new APIError('internal', result.error || 'Error al desasignar el perfil');
-  }
+  await desasignarPerfilCore(clienteId, cuentaId, perfilNombre, uid);
 
   return { success: true, perfilNombre, cuentaId };
 }

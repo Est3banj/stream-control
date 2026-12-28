@@ -188,12 +188,46 @@ describe('generarNotificacionesVencimientos', () => {
     expect(backend.getData('clientes', 'cl-vencido-1')!.cuentaId).toBeUndefined();
   });
 
-  it('limpiarPerfilesVencidos: maneja más de 500 registros con reinstanciación de batch', async () => {
-    // 505 clientes vencidos sin cuenta (1 write cada uno)
+  it('limpiarPerfilesVencidos: conserva ambas liberaciones en una misma cuenta', async () => {
+    const perfiles = ['Ana', 'Bruno'].map((nombre, index) => {
+      const perfilAsignado = `p${index}`;
+      backend.seed('clientes', `cl-${index}`, {
+        nombre, propietarioId: 'uid-1', cuentaId: 'cu-1', perfilAsignado, fechaVencimiento: AYER,
+      });
+      return { nombre: perfilAsignado, estado: 'asignado', clienteNombre: nombre };
+    });
+    backend.seed('cuentas', 'cu-1', { propietarioId: 'uid-1', estado: 'asignada', perfiles });
+
+    expect(await limpiarPerfilesVencidos()).toBe(2);
+    expect(backend.getData('cuentas', 'cu-1')?.perfiles).toEqual([
+      { nombre: 'p0', estado: 'disponible' },
+      { nombre: 'p1', estado: 'disponible' },
+    ]);
+  });
+
+  it('limpiarPerfilesVencidos: conserva las referencias cuando el perfil ya pertenece a otro cliente', async () => {
+    const cliente = {
+      nombre: 'Ana', propietarioId: 'uid-1', cuentaId: 'cu-1', perfilAsignado: 'p1', fechaVencimiento: AYER,
+    };
+    const cuenta = {
+      propietarioId: 'uid-1',
+      estado: 'asignada',
+      perfiles: [{ nombre: 'p1', estado: 'asignado', clienteNombre: 'Bruno' }],
+    };
+    backend.seed('clientes', 'cl-1', cliente);
+    backend.seed('cuentas', 'cu-1', cuenta);
+
+    expect(await limpiarPerfilesVencidos()).toBe(0);
+    expect(backend.getData('clientes', 'cl-1')).toEqual(cliente);
+    expect(backend.getData('cuentas', 'cu-1')).toEqual(cuenta);
+  });
+
+  it('limpiarPerfilesVencidos: maneja más de 500 vínculos huérfanos', async () => {
     for (let i = 0; i < 505; i++) {
       backend.seed('clientes', `cl-mass-${i}`, {
         nombre: `Cliente ${i}`,
         fechaVencimiento: AYER,
+        propietarioId: 'uid-1',
         cuentaId: 'cu-inexistente',
         perfilAsignado: 'p1',
       });
