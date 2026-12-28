@@ -147,15 +147,24 @@ export function calculateAdminMetrics(
   const arpu = activeTenantsCount > 0 ? mrr / activeTenantsCount : 0;
   const tasaConversion = totalTenants > 0 ? (activeTenantsCount / totalTenants) * 100 : 0;
 
-  // Cartera pendiente (pending or overdue subscriptions)
-  const suscripcionesPendientes = tenantSuscripciones.filter(
-    (s) => s.estado !== 'cancelada' && (s.pagoEstado === 'pendiente' || s.pagoEstado === 'vencido')
+  const starterPlanIds = new Set(
+    planes.filter((p) => p.nombre?.trim().toLowerCase() === 'starter').map((p) => p.id)
   );
-  const carteraPendiente = suscripcionesPendientes.reduce(
-    (sum, s) => sum + (Number(s.monto) || 0),
-    0
-  );
-  const totalPendientesCount = suscripcionesPendientes.length;
+  let carteraPendiente = 0;
+  let totalPendientesCount = 0;
+  for (const s of tenantSuscripciones) {
+    if (s.estado === 'cancelada' || (s.pagoEstado !== 'pendiente' && s.pagoEstado !== 'vencido')) continue;
+
+    // Starter is free. Use explicit names or an exact catalog ID for unnamed records.
+    const planNombre = s.planNombre?.trim().toLowerCase();
+    if (planNombre === 'starter' || (!planNombre && starterPlanIds.has(s.planId))) continue;
+
+    const monto = Number(s.monto);
+    if (!Number.isFinite(monto) || monto <= 0) continue;
+
+    carteraPendiente += monto;
+    totalPendientesCount += 1;
+  }
 
   // Total recaudado histórico
   const totalRecaudadoHistorico = tenantSuscripciones
