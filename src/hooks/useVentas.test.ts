@@ -1,4 +1,4 @@
-import { renderHook, waitFor } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const mockOnSnapshot = vi.fn();
@@ -27,7 +27,7 @@ function createQuerySnapshot<T>(docs: T[]) {
 }
 
 describe('useVentas', () => {
-  let useVentas: (user: { uid: string; email: string; rol: string } | null) => { ventas: any[]; loading: boolean };
+  let useVentas: typeof import('./useVentas').default;
   const mockUser = { uid: 'test-uid', email: 'test@test.com', rol: 'usuario' };
 
   beforeEach(async () => {
@@ -71,6 +71,52 @@ describe('useVentas', () => {
 
     expect(result.current.ventas).toEqual([]);
     expect(result.current.loading).toBe(false);
+  });
+
+  it('shares only matching query identities and discards snapshots from retired listeners', () => {
+    const listeners: Array<{
+      next: (snapshot: ReturnType<typeof createQuerySnapshot>) => void;
+      unsubscribe: ReturnType<typeof vi.fn>;
+    }> = [];
+    mockOnSnapshot.mockImplementation((_query, next) => {
+      const unsubscribe = vi.fn();
+      listeners.push({ next, unsubscribe });
+      return unsubscribe;
+    });
+
+    const user = renderHook(({ identity }) => useVentas(identity), {
+      initialProps: { identity: mockUser as typeof mockUser | null },
+    });
+    const peer = renderHook(() => useVentas(mockUser));
+    expect(listeners).toHaveLength(1);
+
+    const admin = renderHook(() => useVentas({ ...mockUser, rol: 'admin' }));
+    const other = renderHook(() => useVentas({ ...mockUser, uid: 'other' }));
+    expect(listeners).toHaveLength(3);
+
+    act(() => {
+      listeners[0].next(createQuerySnapshot([createDocSnapshot('owner', {})]));
+      listeners[1].next(createQuerySnapshot([createDocSnapshot('admin', {})]));
+    });
+    expect(user.result.current.ventas.map(venta => venta.id)).toEqual(['owner']);
+    expect(peer.result.current.ventas.map(venta => venta.id)).toEqual(['owner']);
+    expect(admin.result.current.ventas.map(venta => venta.id)).toEqual(['admin']);
+    expect(other.result.current).toEqual({ ventas: [], loading: true, error: null });
+
+    user.rerender({ identity: { ...mockUser, rol: 'admin' } });
+    expect(user.result.current.ventas.map(venta => venta.id)).toEqual(['admin']);
+    expect(listeners).toHaveLength(3);
+    user.rerender({ identity: { ...mockUser, uid: 'new' } });
+    expect(user.result.current).toEqual({ ventas: [], loading: true, error: null });
+    expect(listeners[0].unsubscribe).not.toHaveBeenCalled();
+    peer.unmount();
+    expect(listeners[0].unsubscribe).toHaveBeenCalledOnce();
+
+    user.rerender({ identity: null });
+    expect(user.result.current).toEqual({ ventas: [], loading: false, error: null });
+    user.rerender({ identity: mockUser });
+    act(() => listeners[0].next(createQuerySnapshot([createDocSnapshot('retired', {})])));
+    expect(user.result.current).toEqual({ ventas: [], loading: true, error: null });
   });
 
   it('handles empty snapshot', async () => {
