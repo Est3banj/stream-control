@@ -255,6 +255,7 @@ El backend Express (`api/`) corre en **Vercel**; los crons de vencimientos y cle
 git push origin main
 
 # 2. Frontend (Firebase Hosting)
+npm run build
 firebase deploy --only hosting
 
 # 3. Reglas de Firestore
@@ -265,7 +266,11 @@ firebase deploy --only firestore:rules
 >
 > **Nota 2**: El build de la SPA compila a `dist/app/` gracias al `base: '/app/'` en Vite. El script de build también copia `landing/index.html` y `landing/solicitar.html` a `dist/`.
 >
-> **Nota 3 (crons)**: GitHub Actions **pausa automáticamente los `schedule` tras 60 días sin push a la rama por defecto**. Si los crons se detienen, reactivarlos con el fallback documentado (`workflow_dispatch`, ya configurado en ambos): `gh workflow run cron-vencimientos.yml` y `gh workflow run cron-cleanup.yml`.
+> **Nota 3 (crons)**: Vencimientos corre a las 10:00 y 13:00 UTC; cleanup, a las 13:00 UTC. Para ejecutar manualmente: `gh workflow run cron-vencimientos.yml` o `gh workflow run cron-cleanup.yml`. Si GitHub deshabilitó el workflow, habilitalo antes con `gh workflow enable <archivo>`.
+
+**Reintentos de Telegram (vencimientos, mora, suscripciones y cuentas):** el cron guarda la notificación diaria y reserva el intento en Firestore antes de llamar a Telegram. Una ejecución posterior del mismo día reintenta las entregas pendientes que siguen siendo elegibles; si la ejecución anterior se interrumpió, esperá a que venza su reserva de 65 minutos. Los documentos anteriores a este cambio, sin estado de entrega, se conservan sin reenviar. El resumen cuenta envíos confirmados por el helper de Telegram, que en suscripciones confirma el aviso si al menos un chat de admin tuvo éxito; no hay reintento individual de los demás chats.
+
+Telegram y Firestore no comparten una transacción. Si Telegram acepta un mensaje pero se pierde su respuesta o falla el guardado de la confirmación, el reintento puede duplicarlo. Un intento pendiente que no vuelva a ser elegible ese día no se recupera. Revisá los logs del workflow antes de un reintento manual; no hay garantía de entrega exactamente una vez.
 
 ### Variables de entorno
 
@@ -280,7 +285,7 @@ firebase deploy --only firestore:rules
 | `SMTP_PASS` | ✅ | App password de Gmail (⚠️ contiene espacios — respetarlos al cargarla) |
 | `CRON_SECRET` | ✅ | Secreto de `x-cron-secret` para `POST /api/cleanupNoVerificados` |
 
-**GitHub Actions (repo secrets, 3):** `FIREBASE_SERVICE_ACCOUNT`, `TELEGRAM_TOKEN`, `CRON_SECRET` (los workflows de `vencimientos` y `cleanup` usan `${{ secrets.X }}` en el 100% de los casos).
+**GitHub Actions (secrets del repositorio):** `cron-vencimientos.yml` necesita `FIREBASE_SERVICE_ACCOUNT` y `TELEGRAM_TOKEN`; `cron-cleanup.yml` necesita `CRON_SECRET`. El secret `TELEGRAM_WEBHOOK_SECRET` autentica el webhook en Vercel y no es necesario para los envíos del cron.
 
 **Registro inicial del webhook de Telegram** (solo al cambiar dominio/secret):
 
@@ -290,15 +295,9 @@ curl "https://api.telegram.org/bot$TELEGRAM_TOKEN/setWebhook?url=https://api.str
 
 ### Rollback
 
-Mecanismo: **revertir el puntero del backend del frontend** — `VITE_API_BASE_URL` (única constante de decisión, `src/lib/apiClient.ts:4`, con fallback `https://api.streamcontrol.pro`). El backend `api/` en Vercel NO se des-despliega: cambiar de backend es cambiar la variable de entorno, no la infraestructura.
-
-1. Revertir el cambio que apuntó `VITE_API_BASE_URL` al endpoint de Vercel.
-2. Re-deployar el hosting: `firebase deploy --only hosting`.
-3. El backend `api/` queda desplegado en Vercel **sin tocar** (cero downtime del lado del API).
-
-- `functions/` es código de referencia MUERTO: las Cloud Functions originales ya no están accesibles (billing de Firebase cerrado) — **NO son un destino de rollback viable**.
-- Tiempo de rollback estimado: **< 30 min** (revert del puntero + redeploy de hosting).
-- El backend es portable: `api/` (Express estándar) puede hostearse en cualquier runtime Node (Fly.io, Railway, etc.) sin cambios de código.
+- **API HTTP:** restaurar un deployment conocido en Vercel, verificando su compatibilidad con el frontend y Firestore actuales.
+- **Frontend:** restaurar una versión de Firebase Hosting compatible con la API. Cambiar `VITE_API_BASE_URL` solo si existe otro endpoint Express compatible y ya operativo.
+- **Cron:** Vercel no controla el código que ejecuta GitHub Actions. Para revertir el cron, restaurar la versión del código/workflow en la rama por defecto y tener en cuenta los estados de entrega ya escritos antes de volver a ejecutarlo. `functions/` no es un destino de rollback.
 
 ---
 

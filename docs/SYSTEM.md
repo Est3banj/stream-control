@@ -18,11 +18,11 @@ StreamControl Pro es una plataforma SaaS para gestión de negocios de reventa de
 | **Routing** | React Router v6 (`BrowserRouter` con `basename=/app`) |
 | **Estado global** | React Context + hooks (sin Redux/Zustand) |
 | **PWA** | vite-plugin-pwa + Workbox |
-| **Backend** | Firebase (Firestore, Auth, Functions, Hosting) |
-| **Cloud Functions** | Node.js 22, Firebase Functions v1 (1ª gen) |
+| **Backend** | Express (TypeScript, Node.js 22) en Vercel; Firebase para Firestore, Auth y Hosting |
+| **Tareas programadas** | GitHub Actions |
 | **IMAP** | imapflow + mailparser (extracción de códigos) |
 | **Testing** | Vitest + Testing Library (jsdom) |
-| **CI/CD** | Firebase CLI, deploys manuales |
+| **CI/CD** | Vercel para API; Firebase CLI para Hosting y reglas |
 
 ---
 
@@ -58,7 +58,7 @@ StreamControl Pro es una plataforma SaaS para gestión de negocios de reventa de
                                       └──────┬────────┘
                                              │
                     ┌────────────────────────┴──────────┐
-                    │         Cloud Functions            │
+                    │         Express en Vercel           │
                     │  ┌──────────┐ ┌───────────────┐   │
                     │  │generar   │ │consultarCodigo │   │
                     │  │Token     │ │validarToken    │   │
@@ -277,14 +277,14 @@ Documentos temporales para enviar emails de notificación (password_changed, ema
 
 - Login: email + contraseña
 - Registro: email + contraseña + selección de moneda
-- Recuperación: email con link de reset via Cloud Function
+- Recuperación: email con link de reset vía API Express
 
 ### 6.2. Firestore Security Rules
 
 - **Propietario**: cada documento tiene `propietarioId = request.auth.uid`
 - **Admin**: acceso de lectura a TODOS los documentos (visibilidad global)
 - **Usuario regular**: solo lectura/escritura de sus propios documentos
-- **`cuentas_secretos`**: denegado todo (solo Admin SDK via Cloud Functions)
+- **`cuentas_secretos`**: denegado todo (acceso desde el backend vía Admin SDK)
 - **`tokens`**: lectura pública para `validarToken`, escritura solo Admin SDK
 - **`config`**: lectura pública para WhatsApp de soporte
 
@@ -362,36 +362,17 @@ Además del routing normal, existe un handler por fuera del BrowserRouter que de
 
 ---
 
-## 8. Cloud Functions
+## 8. Backend Express y crons
 
-### 8.1. Catálogo completo
+### 8.1. API HTTP
 
-| Función | Tipo | Timeout | Secrets | Descripción |
-|---------|------|---------|---------|-------------|
-| `onNuevoUsuario` | Firestore trigger | — | SMTP_USER, SMTP_PASS | Email de bienvenida al registrarse |
-| `onNotificacionEmail` | Firestore trigger | — | SMTP_USER, SMTP_PASS | Email de cambio password/correo |
-| `enviarCorreoRecuperacion` | Callable (15s) | 15s | SMTP_USER, SMTP_PASS | Enlace de reset password con rate limit (1/min) |
-| `telegramWebhook` | HTTP | — | TELEGRAM_TOKEN, TELEGRAM_WEBHOOK_SECRET | Webhook del bot de Telegram |
-| `generarNotificacionesVencimientos` | PubSub (24h) | — | TELEGRAM_TOKEN, TELEGRAM_WEBHOOK_SECRET | Notificaciones de vencimientos + mora + auto-expiracion suscripciones |
-| `generarToken` | Callable (30s) | 30s | — | Crea token UUID para consulta de códigos (solo Enterprise) |
-| `validarToken` | Callable (15s) | 15s | — | Valida token, devuelve casos disponibles |
-| `consultarCodigo` | Callable (60s) | 60s | — | Conecta IMAP, busca email, extrae código |
-| `guardarCredenciales` | Callable (15s) | 15s | — | Guarda credenciales IMAP en `cuentas_secretos` (Admin SDK) |
-| `toggleToken` | Callable (15s) | 15s | — | Activa/desactiva un token |
-| `consultarCodigoDirecto` | Callable (60s) | 60s | — | Consulta interna (sin token), con rate limit propio |
-| `generarTokenSubdistribuidor` | Callable (30s) | 30s | — | Genera tokens para sub-distribuidores (solo Enterprise) |
+Las rutas activas viven en `api/src/` y se exponen como `POST /api/{fn}` en Vercel. La sección «Backend Express» del [README](../README.md) describe las rutas y sus requisitos de autenticación. Los antiguos triggers Firestore de bienvenida y notificaciones por email son llamadas HTTP explícitas.
 
-### 8.2. Configuración de Secrets
+### 8.2. Tareas programadas
 
-```bash
-# SMTP para emails transaccionales
-firebase functions:secrets:set SMTP_USER       # correo@gmail.com
-firebase functions:secrets:set SMTP_PASS       # contraseña de aplicación
-
-# Telegram Bot
-firebase functions:secrets:set TELEGRAM_TOKEN          # bot token
-firebase functions:secrets:set TELEGRAM_WEBHOOK_SECRET # webhook secret
-```
+- `.github/workflows/cron-vencimientos.yml` ejecuta `api/src/crons/vencimientos.ts` mediante el runner de Node a las 10:00 y 13:00 UTC.
+- `.github/workflows/cron-cleanup.yml` llama a `POST /api/cleanupNoVerificados` en Vercel a las 13:00 UTC.
+- El [runbook de despliegue](../README.md#despliegue-a-producción) documenta la ejecución manual y los límites de los reintentos de Telegram.
 
 ### 8.3. Sistema de Códigos (IMAP)
 
@@ -400,7 +381,7 @@ El sistema de consulta de códigos funciona así:
 1. **Token público** (link corto `/r/uuid`): el vendedor genera un token para un cliente específico
 2. **El cliente abre el link**: sin autenticarse, ve un selector de casos
 3. **Selecciona el caso**: viaje Netflix, código hogar, inicio sesión, etc.
-4. **Cloud Function** `consultarCodigo` conecta vía IMAP al correo de la cuenta de streaming
+4. **API Express** `consultarCodigo` conecta vía IMAP al correo de la cuenta de streaming
 5. **Busca emails** del remitente correspondiente (Netflix, Max, etc.) en las últimas 24h
 6. **Filtra por asunto** según el caso seleccionado
 7. **Extrae el código** mediante regex específico por tipo (4-6 dígitos)
@@ -490,15 +471,9 @@ streamcontrol/
 │   ├── firebase.ts               # Init Firebase
 │   ├── App.tsx                   # Router principal + handler /r/
 │   └── main.tsx                  # Entry point
-├── functions/
-│   ├── src/
-│   │   ├── codigos.ts            # Tokens, validación, consulta IMAP
-│   │   ├── imap.ts               # Conexión IMAP + extracción
-│   │   └── regex.ts              # Patrones de extracción por tipo
-│   ├── index.ts                  # Triggers, webhooks, cron, email
-│   ├── email.ts                  # SMTP con nodemailer
-│   ├── telegram.ts              # Bot de Telegram
-│   └── package.json
+├── api/                          # Express en Vercel y runner de vencimientos
+├── .github/workflows/             # Crons de vencimientos y cleanup
+├── functions/                    # Implementación histórica de referencia
 ├── landing/
 │   ├── index.html               # Landing page principal
 │   └── solicitar.html           # Página de solicitud de plan
@@ -563,17 +538,9 @@ VITE_MESSAGING_SENDER_ID=...
 VITE_APP_ID=...
 ```
 
-### 11.2. Cloud Functions Secrets
+### 11.2. Backend y crons
 
-```bash
-# Email (nodemailer + Gmail SMTP)
-firebase functions:secrets:set SMTP_USER    # ejemplo@gmail.com
-firebase functions:secrets:set SMTP_PASS    # contraseña de aplicación Gmail
-
-# Telegram Bot
-firebase functions:secrets:set TELEGRAM_TOKEN
-firebase functions:secrets:set TELEGRAM_WEBHOOK_SECRET
-```
+Configurá las variables de producción en Vercel y los secrets de los workflows en GitHub Actions según el [README](../README.md#variables-de-entorno).
 
 ---
 
@@ -581,31 +548,11 @@ firebase functions:secrets:set TELEGRAM_WEBHOOK_SECRET
 
 ### 12.1. Pipeline completo
 
-```bash
-# 1. Recompilar Cloud Functions (si hay cambios en functions/)
-cd functions && npx tsc && cd ..
-
-# 2. Buildear SPA + copiar landing pages
-npm run build    # → dist/app/ (SPA) + dist/index.html (landing)
-
-# 3. Commit + push
-git add .
-git commit -m "descripción del cambio"
-git push
-
-# 4. Deployar
-firebase deploy
-
-# Deploy específico:
-firebase deploy --only hosting          # Frontend + landing
-firebase deploy --only functions        # Cloud Functions
-firebase deploy --only firestore:rules  # Reglas de seguridad
-```
+El [README de despliegue](../README.md#despliegue-a-producción) es la referencia operativa: Vercel publica la API, GitHub Actions ejecuta los crons desde la rama por defecto y Firebase CLI publica el frontend y las reglas con `--only hosting` o `--only firestore:rules`. `functions/` queda como código histórico; evitá el despliegue de Functions y el despliegue de Firebase sin `--only`.
 
 ### 12.2. Notas importantes
 
 - **Siempre** rebuildear después de cambios en `App.tsx` o componentes
-- **Siempre** correr `npx tsc` en `functions/` antes de deployar Functions
 - La SPA compila a `dist/app/` (Vite `base: '/app/'`)
 - El script `build` copia `landing/index.html` → `dist/` y `landing/solicitar.html` → `dist/`
 - El favicon se elimina automáticamente del build (`rm -f dist/favicon.ico`)
@@ -637,7 +584,8 @@ No hay tests para el routing (ni el handler de `/r/` ni la configuración de Fir
 ## 14. Monitoreo y Observabilidad
 
 - **Google Analytics**: configurado via `AnalyticsTracker.tsx` (trackea page views en SPA) + Google Tag en landing pages
-- **Firebase Functions logs**: `firebase functions:log`
+- **API**: logs del deployment en Vercel
+- **Crons**: logs de las ejecuciones de GitHub Actions
 - **Firebase Console**: dashboard de uso, errores, y rendimiento
 
 ---
