@@ -9,7 +9,7 @@ import { useMoneda } from '../hooks/useMoneda';
 type ModalType = 'email' | 'password' | null;
 
 export default function Ajustes() {
-  const { user, logout, updateProfileData, updateUserEmail, updateUserPassword } = useAuth();
+  const { user, logout, updateProfileData, updateUserEmail, updateUserPassword, pendingEmail } = useAuth();
   const { moneda: monedaActual } = useMoneda();
 
   const [nombre, setNombre] = useState(user?.nombre || '');
@@ -76,16 +76,20 @@ export default function Ajustes() {
     setGuardando(true);
     try {
       await updateUserEmail(newEmail.trim(), currentPassword);
-      toast.success('Correo actualizado. Verificá el correo nuevo para seguir usando la app.', { duration: 5000 });
+      toast.success('Solicitud de cambio registrada.');
       setModal(null);
     } catch (err: unknown) {
       const error = err as { code?: string; message?: string };
-      if (error.code === 'auth/wrong-password') {
+      if (error.code === 'auth/wrong-password' || error.code === 'auth/invalid-credential') {
         toast.error('Contraseña incorrecta');
-      } else if (error.code === 'auth/email-already-in-use') {
-        toast.error('Ese correo ya está en uso');
+      } else if (error.code === 'auth/invalid-email') {
+        toast.error('Ingresá un correo válido');
+      } else if (error.code === 'auth/requires-recent-login') {
+        toast.error('Volvé a iniciar sesión antes de cambiar tu correo');
+      } else if (newEmail.trim().toLowerCase() === user?.email?.toLowerCase()) {
+        toast.error('El nuevo correo no puede ser idéntico al actual');
       } else {
-        toast.error(error.message || 'Error al cambiar el correo');
+        toast.error('No pudimos solicitar el cambio de correo. Intentá de nuevo.');
       }
     } finally {
       setGuardando(false);
@@ -232,6 +236,12 @@ export default function Ajustes() {
               className="w-full opacity-60 cursor-not-allowed bg-slate-950/60 border border-slate-800 text-slate-300 font-mono"
             />
           </div>
+          {pendingEmail && (
+            <p role="status" className="break-words text-sm text-slate-300">
+              Cambio pendiente para <strong>{pendingEmail}</strong>. Tu correo actual sigue activo.
+              Buscá el enlace en el nuevo correo. Después de confirmarlo, cerrá sesión y volvé a ingresar con la nueva dirección.
+            </p>
+          )}
           <button
             onClick={() => abrirModal('email')}
             className="btn-primary shadow-lg shadow-indigo-950/50"
@@ -277,7 +287,7 @@ export default function Ajustes() {
                 </h2>
                 <p className="text-slate-400 mt-1 text-sm">
                   {modal === 'email'
-                    ? 'Ingresá tu nueva dirección de correo'
+                    ? 'Confirmá el cambio desde tu nuevo correo'
                     : 'Ingresá tu nueva contraseña'}
                 </p>
               </div>
@@ -360,7 +370,9 @@ export default function Ajustes() {
                   disabled={guardando}
                   className="btn-primary flex-1 shadow-lg shadow-indigo-950/50"
                 >
-                  {guardando ? 'Guardando...' : 'Confirmar'}
+                  {modal === 'email'
+                    ? (guardando ? 'Solicitando...' : 'Solicitar cambio')
+                    : (guardando ? 'Guardando...' : 'Confirmar')}
                 </button>
               </div>
             </div>

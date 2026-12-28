@@ -9,8 +9,8 @@ import {
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
-  updateEmail,
   updatePassword,
+  verifyBeforeUpdateEmail,
 } from "firebase/auth";
 import { collection, addDoc, doc, getDoc, getDocFromServer, setDoc, updateDoc } from "firebase/firestore";
 import { callFunction } from '../lib/apiClient';
@@ -21,7 +21,7 @@ const fireAndForget = (fn: string, data?: unknown): void => {
   callFunction(fn, data).catch(() => callFunction(fn, data).catch(() => undefined));
 };
 
-async function encolarNotificacionSeguridad(uid: string, tipo: 'email_changed' | 'password_changed'): Promise<void> {
+async function encolarNotificacionSeguridad(uid: string, tipo: 'password_changed'): Promise<void> {
   try {
     const ref = await addDoc(collection(db, 'notificacionesEmailV2'), {
       tipo,
@@ -48,6 +48,7 @@ interface AuthContextValue {
   verificarCodigo: (codigo: string, overrideEmail?: string) => Promise<void>;
   refreshUser: () => Promise<boolean>;
   updateProfileData: (data: { nombre?: string; moneda?: string; tasa?: number }) => Promise<void>;
+  pendingEmail: string | null;
   updateUserEmail: (newEmail: string, currentPassword: string) => Promise<void>;
   updateUserPassword: (newPassword: string, currentPassword: string) => Promise<void>;
 }
@@ -93,7 +94,7 @@ function buildUser(firebaseUser: User, profile: Record<string, unknown>): Fireba
     ...firebaseUser,
     ...profile,
     uid: firebaseUser.uid,
-    correo: (profile.correo as string) || (profile.email as string) || firebaseUser.email || '',
+    correo: firebaseUser.email || (profile.correo as string) || (profile.email as string) || '',
     email: firebaseUser.email || (profile.email as string) || (profile.correo as string) || '',
     emailVerified: Boolean(
       firebaseUser.emailVerified ||
@@ -108,15 +109,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<FirebaseUserWithData | null>(null);
   const [loading, setLoading] = useState(true);
   const [profileError, setProfileError] = useState<string | null>(null);
+  const [emailChange, setEmailChange] = useState<{ uid: string; previous: string; next: string } | null>(null);
   const request = useRef(0);
   const interactive = useRef(false);
 
   const loadProfile = useCallback(async (firebaseUser: User, attempt: number, createGoogleProfile = false) => {
     const isCurrent = () => request.current === attempt && auth.currentUser === firebaseUser;
     let profile: Record<string, unknown> | undefined;
+    let authReloaded = false;
     try {
       try {
         await firebaseUser.reload();
+        authReloaded = true;
       } catch {
         // Firestore can still provide profile and verification data.
       }
@@ -171,6 +175,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       throw new Error(message);
     }
 
+    // Firebase's hosted action can complete on another device. Only reconcile
+    // the profile from a verified address freshly read from Firebase Auth.
+    const verifiedEmail = authReloaded && firebaseUser.emailVerified && firebaseUser.email;
+    if (verifiedEmail && (profile.correo || profile.email) !== verifiedEmail) {
+      try {
+        await updateDoc(doc(db, 'usuarios', firebaseUser.uid), { correo: verifiedEmail });
+      } catch (error) {
+        console.warn('No se pudo sincronizar el correo del perfil:', error);
+      }
+      if (!isCurrent()) return;
+    }
+
+    setEmailChange(change => change?.uid === firebaseUser.uid && change.previous === firebaseUser.email ? change : null);
     const loadedUser = buildUser(firebaseUser, profile);
     setUser(loadedUser);
     return loadedUser;
@@ -351,6 +368,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logout = async () => {
     const attempt = ++request.current;
+    setEmailChange(null);
     setUser(null);
     setLoading(true);
     try {
@@ -397,10 +415,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return userCredential;
     });
 
-  const reauthenticate = async (password: string): Promise<void> => {
-    if (!auth.currentUser?.email) throw new Error("No hay sesión activa");
-    const credential = EmailAuthProvider.credential(auth.currentUser.email, password);
-    await reauthenticateWithCredential(auth.currentUser, credential);
+  const reauthenticate = async (password: string): Promise<User> => {
+    const current = auth.currentUser;
+    if (!current?.email) throw new Error("No hay sesión activa");
+    const credential = EmailAuthProvider.credential(current.email, password);
+    await reauthenticateWithCredential(current, credential);
+    return current;
   };
 
   const updateProfileData = async (data: { nombre?: string; moneda?: string; tasa?: number }): Promise<void> => {
@@ -410,13 +430,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const updateUserEmail = async (newEmail: string, currentPassword: string): Promise<void> => {
-    if (!auth.currentUser) throw new Error("No hay sesión activa");
-    await reauthenticate(currentPassword);
-    await updateEmail(auth.currentUser, newEmail);
-    await updateDoc(doc(db, "usuarios", auth.currentUser.uid), { correo: newEmail });
-    // updateEmail resetea emailVerified a false → el usuario debe re-verificar
-    setUser(prev => prev ? { ...prev, correo: newEmail, emailVerified: false } as FirebaseUserWithData : null);
-    await encolarNotificacionSeguridad(auth.currentUser.uid, 'email_changed');
+    const previous = auth.currentUser?.email;
+    if (!previous) throw new Error("No hay sesión activa");
+    const next = newEmail.trim().toLowerCase();
+    if (next === previous.toLowerCase()) throw new Error('El nuevo correo no puede ser idéntico al actual');
+
+    const attempt = request.current;
+    const current = await reauthenticate(currentPassword);
+    const isCurrent = () => request.current === attempt && auth.currentUser === current && current.email === previous;
+    if (!isCurrent()) throw new Error('La sesión cambió. Volvé a iniciar sesión.');
+    await verifyBeforeUpdateEmail(current, next);
+    if (isCurrent()) setEmailChange({ uid: current.uid, previous, next });
   };
 
   const updateUserPassword = async (newPassword: string, currentPassword: string): Promise<void> => {
@@ -426,8 +450,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await encolarNotificacionSeguridad(auth.currentUser.uid, 'password_changed');
   };
 
+  const pendingEmail = emailChange && emailChange.uid === user?.uid && emailChange.previous === user.email
+    ? emailChange.next
+    : null;
+
   return (
-    <AuthContext.Provider value={{ user, login, loginWithGoogle, register, logout, loading, profileError, retryProfile, sendVerificationEmail, enviarCodigoOTP, verificarCodigo, refreshUser, updateProfileData, updateUserEmail, updateUserPassword }}>
+    <AuthContext.Provider value={{ user, login, loginWithGoogle, register, logout, loading, profileError, retryProfile, sendVerificationEmail, enviarCodigoOTP, verificarCodigo, refreshUser, updateProfileData, pendingEmail, updateUserEmail, updateUserPassword }}>
       {children}
     </AuthContext.Provider>
   );

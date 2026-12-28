@@ -14,7 +14,7 @@ import LoadingScreen from '../LoadingScreen';
 import toast from 'react-hot-toast';
 
 export default function VerificarEmail() {
-  const { user, loading, enviarCodigoOTP, verificarCodigo, logout } = useAuth();
+  const { user, loading, enviarCodigoOTP, verificarCodigo, logout, pendingEmail } = useAuth();
   const nav = useNavigate();
   const [searchParams] = useSearchParams();
 
@@ -24,9 +24,7 @@ export default function VerificarEmail() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [enviando, setEnviando] = useState(false);
-  const [currentDisplayEmail, setCurrentDisplayEmail] = useState<string>(
-    user?.correo || user?.email || ''
-  );
+  const currentDisplayEmail = user?.email || user?.correo || '';
   const { config } = useAdminConfig();
   const whatsappNumber = getWhatsAppSupportNumber(config?.whatsapp);
   const mensajeWhatsApp = encodeURIComponent(
@@ -34,18 +32,7 @@ export default function VerificarEmail() {
   );
   const whatsappSupportUrl = `https://wa.me/${whatsappNumber}?text=${mensajeWhatsApp}`;
 
-  useEffect(() => {
-    if (user?.correo || user?.email) {
-      setCurrentDisplayEmail(user.correo || user.email || '');
-    }
-  }, [user?.correo, user?.email]);
-
-  // Si vino con ?verified=true (ej. desde enlace legado de confirmación)
-  useEffect(() => {
-    if (searchParams.get('verified') === 'true' && user?.uid) {
-      setStep('SUCCESS');
-    }
-  }, [searchParams, user?.uid]);
+  const showSuccess = step === 'SUCCESS' || (searchParams.get('verified') === 'true' && user?.emailVerified);
 
   const handleVerify = useCallback(
     async (codeToVerify?: string) => {
@@ -128,14 +115,14 @@ export default function VerificarEmail() {
     return <Navigate to="/login" replace />;
   }
 
-  if (step !== 'SUCCESS' && (user.emailVerified || user.rol === 'admin')) {
+  if (!showSuccess && (user.emailVerified || user.rol === 'admin')) {
     return <Navigate to="/" replace />;
   }
 
   return (
     <AuthLayout hideHeader>
       <AnimatePresence mode="wait">
-        {step === 'SUCCESS' ? (
+        {showSuccess ? (
           <SuccessCelebration
             key="success-celebration"
             onContinue={handleSuccessRedirect}
@@ -206,6 +193,14 @@ export default function VerificarEmail() {
                 <span>Editar</span>
               </button>
             </div>
+
+            {pendingEmail && (
+              <p role="status" className="mb-3 w-full break-words text-left text-sm text-slate-300">
+                Cambio pendiente para <strong>{pendingEmail}</strong>. Buscá el enlace en ese correo.
+                Después de confirmarlo, cerrá sesión y volvé a ingresar con la nueva dirección.
+                Mientras tanto, el código sigue correspondiendo al destinatario actual.
+              </p>
+            )}
 
             {/* Entrada de 6 Dígitos OTP */}
             <OtpInput
@@ -292,12 +287,6 @@ export default function VerificarEmail() {
         isOpen={isModalOpen}
         onClose={() => setIsModalOpen(false)}
         currentEmail={currentDisplayEmail}
-        onSuccess={(newEmail) => {
-          setCurrentDisplayEmail(newEmail);
-          setOtpCode('');
-          setErrorMessage(null);
-          toast.success('Correo actualizado y nuevo código enviado.');
-        }}
       />
     </AuthLayout>
   );

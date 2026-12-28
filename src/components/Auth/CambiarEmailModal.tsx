@@ -7,17 +7,15 @@ import toast from "react-hot-toast";
 interface CambiarEmailModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSuccess: (newEmail: string) => void;
   currentEmail?: string;
 }
 
 export const CambiarEmailModal: React.FC<CambiarEmailModalProps> = ({
   isOpen,
   onClose,
-  onSuccess,
   currentEmail = "",
 }) => {
-  const { updateUserEmail, enviarCodigoOTP, sendVerificationEmail } = useAuth();
+  const { updateUserEmail } = useAuth();
   const [newEmail, setNewEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
@@ -55,19 +53,9 @@ export const CambiarEmailModal: React.FC<CambiarEmailModalProps> = ({
     setLoading(true);
     try {
       await updateUserEmail(emailTrimmed, password);
-      // Reenviar código OTP de verificación al nuevo correo
-      try {
-        if (enviarCodigoOTP) {
-          await enviarCodigoOTP(emailTrimmed);
-        } else {
-          await sendVerificationEmail();
-        }
-      } catch (sendErr) {
-        console.warn("Error reenviando código:", sendErr);
-      }
-
-      toast.success("Correo actualizado. Te enviamos un nuevo código.");
-      onSuccess(emailTrimmed);
+      toast.success("Solicitud de cambio registrada.");
+      setNewEmail("");
+      setPassword("");
       onClose();
     } catch (err: unknown) {
       console.error("Error al cambiar email:", err);
@@ -77,10 +65,6 @@ export const CambiarEmailModal: React.FC<CambiarEmailModalProps> = ({
         error.code === "auth/invalid-credential"
       ) {
         setErrorMsg("Contraseña incorrecta. Verificá tus credenciales.");
-      } else if (error.code === "auth/email-already-in-use") {
-        setErrorMsg(
-          "Este correo electrónico ya está registrado en el sistema.",
-        );
       } else if (error.code === "auth/invalid-email") {
         setErrorMsg("El correo ingresado no es válido.");
       } else if (error.code === "auth/requires-recent-login") {
@@ -89,7 +73,7 @@ export const CambiarEmailModal: React.FC<CambiarEmailModalProps> = ({
         );
       } else {
         setErrorMsg(
-          error.message || "Error al actualizar el correo. Intentá de nuevo.",
+          "No pudimos solicitar el cambio de correo. Intentá de nuevo.",
         );
       }
     } finally {
@@ -137,7 +121,7 @@ export const CambiarEmailModal: React.FC<CambiarEmailModalProps> = ({
                   Corregir correo
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Actualizá tu dirección de email
+                  Confirmá el cambio desde tu nuevo correo
                 </p>
               </div>
             </div>
@@ -215,10 +199,10 @@ export const CambiarEmailModal: React.FC<CambiarEmailModalProps> = ({
                   {loading ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Guardando...</span>
+                      <span>Solicitando...</span>
                     </>
                   ) : (
-                    <span>Actualizar y Enviar</span>
+                    <span>Solicitar cambio</span>
                   )}
                 </button>
               </div>

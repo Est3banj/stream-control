@@ -12,8 +12,9 @@ const firebase = vi.hoisted(() => ({
   setDoc: vi.fn(),
   updateDoc: vi.fn(),
   addDoc: vi.fn(),
+  credential: vi.fn(),
   reauthenticate: vi.fn(),
-  updateEmail: vi.fn(),
+  verifyBeforeUpdateEmail: vi.fn(),
   updatePassword: vi.fn(),
   callFunction: vi.fn(),
   observe: vi.fn(),
@@ -27,9 +28,9 @@ vi.mock('firebase/auth', () => ({
   createUserWithEmailAndPassword: firebase.createUser,
   signInWithPopup: firebase.signIn,
   GoogleAuthProvider: class {},
-  EmailAuthProvider: { credential: vi.fn() },
+  EmailAuthProvider: { credential: firebase.credential },
   reauthenticateWithCredential: firebase.reauthenticate,
-  updateEmail: firebase.updateEmail,
+  verifyBeforeUpdateEmail: firebase.verifyBeforeUpdateEmail,
   updatePassword: firebase.updatePassword,
 }));
 vi.mock('firebase/firestore', () => ({
@@ -83,21 +84,18 @@ beforeEach(() => {
 });
 
 describe('AuthProvider security notifications', () => {
-  it.each([
-    ['updateUserEmail', 'email_changed', 'new@example.com', firebase.updateEmail],
-    ['updateUserPassword', 'password_changed', 'new-password', firebase.updatePassword],
-  ] as const)('%s writes only V2 and retries only the V2 route', async (method, tipo, value, updateCredential) => {
+  it('updates the password, writes only V2 and retries only the V2 route', async () => {
     firebase.auth.currentUser = account;
     firebase.addDoc.mockResolvedValue({ id: 'notification-1' });
     firebase.callFunction.mockRejectedValueOnce(new Error('offline'));
     const { result } = renderHook(useAuth, { wrapper: AuthProvider });
     await waitFor(() => expect(result.current.user?.uid).toBe(account.uid));
 
-    await act(async () => result.current[method](value, 'current-password'));
+    await act(async () => result.current.updateUserPassword('new-password', 'current-password'));
 
-    expect(updateCredential).toHaveBeenCalledWith(account, value);
+    expect(firebase.updatePassword).toHaveBeenCalledWith(account, 'new-password');
     expect(firebase.addDoc.mock.calls).toEqual([['notificacionesEmailV2', {
-      uid: account.uid, tipo, fecha: expect.any(String),
+      uid: account.uid, tipo: 'password_changed', fecha: expect.any(String),
     }]]);
     expect(firebase.callFunction.mock.calls).toEqual([
       ['onNotificacionEmailV2', { notificacionId: 'notification-1' }],
@@ -117,6 +115,81 @@ describe('AuthProvider security notifications', () => {
     expect(firebase.updatePassword).toHaveBeenCalledOnce();
     expect(firebase.addDoc).toHaveBeenCalledOnce();
     expect(firebase.callFunction).not.toHaveBeenCalled();
+  });
+});
+
+describe('AuthProvider email changes', () => {
+  it('requests Firebase verification without changing the active address or sending an OTP or notice', async () => {
+    firebase.auth.currentUser = account;
+    firebase.getProfile.mockResolvedValueOnce(snapshot({ ...activeProfile, correo: account.email }));
+    const credential = { providerId: 'password' };
+    firebase.credential.mockReturnValueOnce(credential);
+    const { result } = renderHook(useAuth, { wrapper: AuthProvider });
+    await waitFor(() => expect(result.current.user?.uid).toBe(account.uid));
+
+    await act(async () => result.current.updateUserEmail(' New@example.com ', 'current-password'));
+
+    expect(firebase.credential).toHaveBeenCalledWith(account.email, 'current-password');
+    expect(firebase.reauthenticate).toHaveBeenCalledWith(account, credential);
+    expect(firebase.verifyBeforeUpdateEmail).toHaveBeenCalledWith(account, 'new@example.com');
+    expect(result.current.pendingEmail).toBe('new@example.com');
+    expect(result.current.user).toMatchObject({ email: account.email, correo: account.email, emailVerified: true });
+    expect(firebase.updateDoc).not.toHaveBeenCalled();
+    expect(firebase.addDoc).not.toHaveBeenCalled();
+    expect(firebase.callFunction).not.toHaveBeenCalled();
+  });
+
+  it('does not mark a rejected verification request as pending', async () => {
+    firebase.auth.currentUser = account;
+    firebase.getProfile.mockResolvedValueOnce(snapshot({ ...activeProfile, correo: account.email }));
+    firebase.verifyBeforeUpdateEmail.mockRejectedValueOnce(new Error('offline'));
+    const { result } = renderHook(useAuth, { wrapper: AuthProvider });
+    await waitFor(() => expect(result.current.user?.uid).toBe(account.uid));
+
+    await act(async () => {
+      await expect(result.current.updateUserEmail('new@example.com', 'current-password')).rejects.toThrow('offline');
+    });
+
+    expect(result.current.pendingEmail).toBeNull();
+    expect(firebase.updateDoc).not.toHaveBeenCalled();
+  });
+
+  it('clears pending and reconciles the address after signing in with the verified change', async () => {
+    firebase.auth.currentUser = account;
+    firebase.getProfile.mockResolvedValue(snapshot({ ...activeProfile, correo: account.email }));
+    const { result } = renderHook(useAuth, { wrapper: AuthProvider });
+    await waitFor(() => expect(result.current.user?.uid).toBe(account.uid));
+    await act(async () => result.current.updateUserEmail('new@example.com', 'current-password'));
+    expect(result.current.pendingEmail).toBe('new@example.com');
+
+    const changedAccount = { ...account, email: 'new@example.com' } as User;
+    firebase.signIn.mockImplementationOnce(async () => {
+      changeSession(changedAccount);
+      return { user: changedAccount };
+    });
+    await act(async () => result.current.login('new@example.com', 'current-password'));
+
+    expect(result.current.pendingEmail).toBeNull();
+    expect(result.current.user).toMatchObject({ email: changedAccount.email, emailVerified: true });
+    expect(firebase.updateDoc).toHaveBeenCalledExactlyOnceWith(account.uid, { correo: changedAccount.email });
+    expect(firebase.addDoc).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('reconciles a changed Auth address only when verified (%s)', async (emailVerified) => {
+    const changedAccount = { ...account, email: 'new@example.com', emailVerified } as User;
+    firebase.auth.currentUser = changedAccount;
+    firebase.getProfile.mockResolvedValueOnce(snapshot({ ...activeProfile, correo: account.email }));
+    const { result } = renderHook(useAuth, { wrapper: AuthProvider });
+    await waitFor(() => expect(result.current.user?.email).toBe(changedAccount.email));
+
+    expect(result.current.user?.correo).toBe(changedAccount.email);
+    expect(result.current.user?.emailVerified).toBe(emailVerified);
+    if (emailVerified) {
+      expect(firebase.updateDoc).toHaveBeenCalledExactlyOnceWith(account.uid, { correo: changedAccount.email });
+    } else {
+      expect(firebase.updateDoc).not.toHaveBeenCalled();
+    }
+    expect(firebase.addDoc).not.toHaveBeenCalled();
   });
 });
 

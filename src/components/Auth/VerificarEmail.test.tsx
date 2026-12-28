@@ -26,6 +26,7 @@ let mockUser: {
   emailVerified: false,
   rol: 'usuario',
 };
+let mockPendingEmail: string | null = null;
 
 vi.mock('react-router-dom', async () => {
   const actual = await vi.importActual<typeof import('react-router-dom')>('react-router-dom');
@@ -43,6 +44,7 @@ vi.mock('../../contexts/AuthContext', () => ({
     refreshUser: mockRefreshUser,
     logout: mockLogout,
     updateUserEmail: mockUpdateUserEmail,
+    pendingEmail: mockPendingEmail,
   }),
 }));
 
@@ -70,6 +72,7 @@ describe('VerificarEmail OTP Flow Component', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     sessionStorage.clear();
+    mockPendingEmail = null;
     mockAdminConfig = { whatsapp: '' };
     mockUser = {
       uid: 'usr-100',
@@ -203,11 +206,12 @@ describe('VerificarEmail OTP Flow Component', () => {
     expect(screen.getByText(/Reenviar código \(\d+s\)/i)).toBeInTheDocument();
   });
 
-  it('opens CambiarEmailModal when clicking edit and updates email on success', async () => {
-    mockUpdateUserEmail.mockResolvedValueOnce(undefined);
-    mockEnviarCodigoOTP.mockResolvedValueOnce(undefined);
+  it('shows the pending address without switching the OTP recipient', async () => {
+    mockUpdateUserEmail.mockImplementationOnce(async (email: string) => {
+      mockPendingEmail = email;
+    });
 
-    render(
+    const { rerender } = render(
       <MemoryRouter>
         <VerificarEmail />
       </MemoryRouter>
@@ -226,13 +230,20 @@ describe('VerificarEmail OTP Flow Component', () => {
       target: { value: 'password123' },
     });
 
-    fireEvent.click(screen.getByText('Actualizar y Enviar'));
+    fireEvent.click(screen.getByText('Solicitar cambio'));
 
     await waitFor(() => {
       expect(mockUpdateUserEmail).toHaveBeenCalledWith('nuevo@dominio.com', 'password123');
     });
 
-    expect(screen.getByText('nuevo@dominio.com')).toBeInTheDocument();
+    rerender(<MemoryRouter><VerificarEmail /></MemoryRouter>);
+    expect(screen.getByRole('status')).toHaveTextContent('Cambio pendiente para nuevo@dominio.com');
+    expect(mockEnviarCodigoOTP).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByText('Reenviar código'));
+    await waitFor(() => expect(mockEnviarCodigoOTP).toHaveBeenCalledExactlyOnceWith('ana@example.com'));
+    expect(decodeURIComponent(screen.getByRole('link', { name: 'Contactar soporte' }).getAttribute('href')!))
+      .toContain('Mi correo es: ana@example.com');
   });
 
   it('handles logout button', async () => {
@@ -253,7 +264,8 @@ describe('VerificarEmail OTP Flow Component', () => {
     });
   });
 
-  it('renders celebration screen when ?verified=true query param is present', async () => {
+  it('renders the legacy celebration only for a verified session', async () => {
+    mockUser!.emailVerified = true;
     render(
       <MemoryRouter initialEntries={['/verificar-email?verified=true']}>
         <VerificarEmail />
@@ -261,6 +273,16 @@ describe('VerificarEmail OTP Flow Component', () => {
     );
 
     expect(await screen.findByText('¡Tu cuenta está lista!')).toBeInTheDocument();
+  });
+
+  it('does not treat the verified query parameter as proof', () => {
+    render(
+      <MemoryRouter initialEntries={['/verificar-email?verified=true']}>
+        <VerificarEmail />
+      </MemoryRouter>
+    );
+    expect(screen.getByText('Verificación de seguridad')).toBeInTheDocument();
+    expect(screen.queryByText('¡Tu cuenta está lista!')).not.toBeInTheDocument();
   });
 
   it('calls all hooks consistently without throwing early return violations across re-renders', async () => {
@@ -324,37 +346,6 @@ describe('VerificarEmail OTP Flow Component', () => {
 
     const href = supportLink.getAttribute('href') || '';
     expect(href).toContain('https://wa.me/573009876543?text=');
-  });
-
-  it('updates WhatsApp support link message when email is changed', async () => {
-    mockUpdateUserEmail.mockResolvedValueOnce(undefined);
-    mockEnviarCodigoOTP.mockResolvedValueOnce(undefined);
-
-    render(
-      <MemoryRouter>
-        <VerificarEmail />
-      </MemoryRouter>
-    );
-
-    const editBtn = screen.getByTitle('Corregir correo');
-    fireEvent.click(editBtn);
-
-    fireEvent.change(screen.getByPlaceholderText('ejemplo@dominio.com'), {
-      target: { value: 'actualizado@dominio.com' },
-    });
-    fireEvent.change(screen.getByPlaceholderText('••••••••'), {
-      target: { value: 'password123' },
-    });
-
-    fireEvent.click(screen.getByText('Actualizar y Enviar'));
-
-    await waitFor(() => {
-      const supportLink = screen.getByRole('link', { name: /Contactar soporte/i });
-      const href = supportLink.getAttribute('href') || '';
-      expect(decodeURIComponent(href)).toContain(
-        'Hola, necesito ayuda con la verificación de mi cuenta en StreamControl. Mi correo es: actualizado@dominio.com'
-      );
-    });
   });
 });
 
