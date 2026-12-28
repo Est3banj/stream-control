@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import React from 'react';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
@@ -12,6 +12,9 @@ let mockAuthState: {
     rol?: string;
   } | null;
   loading: boolean;
+  profileError?: string;
+  retryProfile?: () => Promise<void>;
+  logout?: () => Promise<void>;
 } = {
   user: null,
   loading: false,
@@ -72,6 +75,31 @@ describe('PrivateRoute Route Guard Component', () => {
 
     expect(screen.getByText('Login Page')).toBeInTheDocument();
     expect(screen.queryByText('Protected Content')).not.toBeInTheDocument();
+  });
+
+  it('blocks protected content and offers retry or sign-out after a profile error', () => {
+    const retryProfile = vi.fn().mockResolvedValue(undefined);
+    const logout = vi.fn().mockResolvedValue(undefined);
+    mockAuthState = {
+      user: null,
+      loading: false,
+      profileError: 'No pudimos cargar tu perfil.',
+      retryProfile,
+      logout,
+    };
+
+    render(
+      <MemoryRouter>
+        <PrivateRoute><div>Protected Content</div></PrivateRoute>
+      </MemoryRouter>
+    );
+
+    expect(screen.getByRole('alert')).toHaveTextContent('No pudimos cargar tu perfil.');
+    expect(screen.queryByText('Protected Content')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Reintentar' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Cerrar sesión' }));
+    expect(retryProfile).toHaveBeenCalledOnce();
+    expect(logout).toHaveBeenCalledOnce();
   });
 
   it('redirects unverified regular user to /verificar-email', () => {

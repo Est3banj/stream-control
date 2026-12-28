@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { auth, db } from "../firebase";
 import {
   EmailAuthProvider,
@@ -6,16 +6,15 @@ import {
   GoogleAuthProvider,
   onAuthStateChanged,
   reauthenticateWithCredential,
-  sendEmailVerification,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
   updateEmail,
   updatePassword,
 } from "firebase/auth";
-import { collection, addDoc, doc, getDoc, setDoc, updateDoc } from "firebase/firestore";
+import { collection, addDoc, doc, getDoc, getDocFromServer, setDoc, updateDoc } from "firebase/firestore";
 import { callFunction } from '../lib/apiClient';
-import type { UserCredential } from 'firebase/auth';
+import type { User, UserCredential } from 'firebase/auth';
 import type { FirebaseUserWithData } from '../types/usuario';
 
 const fireAndForget = (fn: string, data?: unknown): void => {
@@ -29,6 +28,8 @@ interface AuthContextValue {
   register: (data: { nombre: string; correo: string; password: string; moneda: string; tasa: number }) => Promise<UserCredential>;
   logout: () => Promise<void>;
   loading: boolean;
+  profileError: string | null;
+  retryProfile: () => Promise<void>;
   sendVerificationEmail: (overrideEmail?: string, overrideNombre?: string) => Promise<void>;
   enviarCodigoOTP: (overrideEmail?: string, overrideNombre?: string) => Promise<void>;
   verificarCodigo: (codigo: string, overrideEmail?: string) => Promise<void>;
@@ -61,11 +62,11 @@ function isExpired(activoHasta: unknown): boolean {
   let fechaLimite: Date;
 
   if (typeof activoHasta === "string") {
-    fechaLimite = new Date(activoHasta);
+    fechaLimite = new Date(/^\d{4}-\d{2}-\d{2}$/.test(activoHasta) ? `${activoHasta}T00:00:00` : activoHasta);
   } else if (typeof (activoHasta as { toDate?: () => Date }).toDate === 'function') {
     fechaLimite = (activoHasta as { toDate: () => Date }).toDate();
   } else if (activoHasta instanceof Date) {
-    fechaLimite = activoHasta;
+    fechaLimite = new Date(activoHasta);
   } else {
     return false;
   }
@@ -74,139 +75,153 @@ function isExpired(activoHasta: unknown): boolean {
   return fechaLimite < hoy;
 }
 
+function buildUser(firebaseUser: User, profile: Record<string, unknown>): FirebaseUserWithData {
+  return {
+    ...firebaseUser,
+    ...profile,
+    uid: firebaseUser.uid,
+    correo: (profile.correo as string) || (profile.email as string) || firebaseUser.email || '',
+    email: firebaseUser.email || (profile.email as string) || (profile.correo as string) || '',
+    emailVerified: Boolean(
+      firebaseUser.emailVerified ||
+      profile.emailVerified === true ||
+      profile.emailVerified === 'true' ||
+      profile.rol === 'admin'
+    ),
+  } as FirebaseUserWithData;
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<FirebaseUserWithData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const request = useRef(0);
+  const interactive = useRef(false);
 
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
-      if (firebaseUser) {
-        try {
-          if (typeof firebaseUser.reload === 'function') {
-            await firebaseUser.reload().catch(() => undefined);
-          }
-        } catch {
-          // ignore reload error
-        }
-
-        try {
-          const ref = doc(db, "usuarios", firebaseUser.uid);
-          const snap = await getDoc(ref);
-          const userData = snap.exists() ? (snap.data() as Record<string, unknown>) : {};
-
-          // 🔒 Cuenta vencida → cerrar sesión automáticamente
-          if (isExpired(userData.activoHasta)) {
-            await signOut(auth);
-            setUser(null);
-            setLoading(false);
-            return;
-          }
-
-          const isVerified = Boolean(
-            firebaseUser.emailVerified ||
-            userData.emailVerified === true ||
-            userData.emailVerified === 'true' ||
-            userData.rol === 'admin'
-          );
-
-          setUser({
-            ...firebaseUser,
-            ...userData,
-            correo: (userData.correo as string) || (userData.email as string) || firebaseUser.email || '',
-            email: firebaseUser.email || (userData.email as string) || (userData.correo as string) || '',
-            emailVerified: isVerified,
-          } as FirebaseUserWithData);
-        } catch (err) {
-          console.error("Error cargando perfil en onAuthStateChanged:", err);
-          setUser({
-            ...firebaseUser,
-            correo: firebaseUser.email || '',
-            email: firebaseUser.email || '',
-            emailVerified: Boolean(firebaseUser.emailVerified),
-          } as FirebaseUserWithData);
-        }
-      } else {
-        setUser(null);
+  const loadProfile = useCallback(async (firebaseUser: User, attempt: number, createGoogleProfile = false) => {
+    const isCurrent = () => request.current === attempt && auth.currentUser === firebaseUser;
+    let profile: Record<string, unknown> | undefined;
+    try {
+      try {
+        await firebaseUser.reload();
+      } catch {
+        // Firestore can still provide profile and verification data.
       }
-      setLoading(false);
-    });
-    return () => unsub();
+      if (!isCurrent()) return;
+      const ref = doc(db, 'usuarios', firebaseUser.uid);
+      const snap = await getDocFromServer(ref);
+      if (!isCurrent()) return;
+      if (snap.exists()) {
+        profile = snap.data();
+      } else if (createGoogleProfile) {
+        profile = {
+          nombre: firebaseUser.displayName || 'Usuario Google',
+          correo: firebaseUser.email,
+          rol: 'usuario',
+          estado: 'activo',
+          moneda: 'COP',
+          tasa: 1,
+          activoHasta: null,
+          createdAt: new Date().toISOString(),
+        };
+        await setDoc(ref, profile);
+      }
+    } catch (error) {
+      if (!isCurrent()) return;
+      console.error('Error cargando perfil:', error);
+      const message = 'No pudimos cargar tu perfil. Intentá de nuevo.';
+      setProfileError(message);
+      throw new Error(message);
+    }
+
+    if (!isCurrent()) return;
+    let rejection = '';
+    if (!profile) {
+      rejection = 'Usuario no registrado en la base de datos';
+    } else if (profile.estado === 'inactivo') {
+      rejection = 'Tu cuenta está inactiva. Contacta al administrador.';
+    } else if (isExpired(profile.activoHasta)) {
+      rejection = 'Tu cuenta ha vencido. Contacta al administrador para renovar.';
+    }
+    if (rejection || !profile) {
+      try {
+        await signOut(auth);
+      } catch (error) {
+        if (isCurrent()) setProfileError(rejection);
+        console.error('Error cerrando una sesión rechazada:', error);
+      }
+      throw new Error(rejection);
+    }
+    if (profile.rol !== 'usuario' && profile.rol !== 'admin') {
+      const message = 'Tu perfil no tiene un rol válido. Intentá de nuevo o contactá al administrador.';
+      setProfileError(message);
+      throw new Error(message);
+    }
+
+    const loadedUser = buildUser(firebaseUser, profile);
+    setUser(loadedUser);
+    return loadedUser;
   }, []);
 
-  const login = async (email: string, password: string) => {
+  const restoreSession = useCallback(async (firebaseUser: User | null) => {
+    const attempt = ++request.current;
+    setUser(null);
+    setProfileError(null);
+    setLoading(Boolean(firebaseUser));
     try {
-      setLoading(true);
-      const userCredential = await signInWithEmailAndPassword(auth, email, password);
-      if (!userCredential || !userCredential.user) {
-        throw new Error("Error al iniciar sesión. Intente nuevamente.");
-      }
+      if (firebaseUser) await loadProfile(firebaseUser, attempt);
+    } catch {
+      // loadProfile either records a recoverable error or signs out.
+    } finally {
+      if (request.current === attempt) setLoading(false);
+    }
+  }, [loadProfile]);
 
-      const firebaseUser = userCredential.user;
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
+      // Interactive flows own the session until profile creation/loading finishes.
+      if (!interactive.current && auth.currentUser === firebaseUser) void restoreSession(firebaseUser);
+    });
+    return () => {
+      ++request.current;
+      unsubscribe();
+    };
+  }, [restoreSession]);
 
-      try {
-        if (typeof firebaseUser.reload === 'function') {
-          await firebaseUser.reload().catch(() => undefined);
-        }
-      } catch {
-        // ignore reload error
-      }
+  const retryProfile = async () => {
+    if (!interactive.current) await restoreSession(auth.currentUser);
+  };
 
-      const ref = doc(db, "usuarios", firebaseUser.uid);
-      const snap = await getDoc(ref);
-      if (!snap.exists()) {
-        await signOut(auth);
-        setLoading(false);
-        throw new Error("Usuario no registrado en la base de datos");
-      }
-      const userData = snap.data() as Record<string, unknown>;
-
-      if (userData.estado === "inactivo") {
-        await signOut(auth);
-        setLoading(false);
-        throw new Error("Tu cuenta está inactiva. Contacta al administrador.");
-      }
-
-      if (isExpired(userData.activoHasta)) {
-        await signOut(auth);
-        setLoading(false);
-        throw new Error("Tu cuenta ha vencido. Contacta al administrador para renovar.");
-      }
-
-      // Verificación de email obligatoria (excepto admins y Google)
-      const isEmailVerified = Boolean(
-        firebaseUser.emailVerified ||
-        userData.emailVerified === true ||
-        userData.emailVerified === 'true' ||
-        userData.rol === 'admin'
-      );
-
-      if (!isEmailVerified) {
-        setUser({
-          ...firebaseUser,
-          ...userData,
-          correo: (userData.correo as string) || (userData.email as string) || firebaseUser.email || '',
-          email: firebaseUser.email || (userData.email as string) || (userData.correo as string) || '',
-          emailVerified: false,
-        } as FirebaseUserWithData);
-        setLoading(false);
-        throw new Error("Verificá tu correo antes de continuar. Revisá tu bandeja de entrada.");
-      }
-
-      setUser({
-        ...firebaseUser,
-        ...userData,
-        correo: (userData.correo as string) || (userData.email as string) || firebaseUser.email || '',
-        email: firebaseUser.email || (userData.email as string) || (userData.correo as string) || '',
-        emailVerified: true,
-      } as FirebaseUserWithData);
-      setLoading(false);
-      return userCredential;
+  const runInteractive = async <T,>(operation: (attempt: number) => Promise<T>): Promise<T> => {
+    if (interactive.current) throw new Error('Ya hay un inicio de sesión en curso.');
+    interactive.current = true;
+    const attempt = ++request.current;
+    setUser(null);
+    setProfileError(null);
+    setLoading(true);
+    try {
+      return await operation(attempt);
     } catch (error) {
-      console.error("Error en login:", error);
-      setLoading(false);
+      // Credential errors can leave an existing Firebase session intact.
+      if (request.current === attempt && (error as { code?: string }).code?.startsWith('auth/')) {
+        await restoreSession(auth.currentUser);
+      }
       throw error;
+    } finally {
+      interactive.current = false;
+      if (request.current === attempt) setLoading(false);
     }
   };
+
+  const login = (email: string, password: string) => runInteractive(async (attempt) => {
+    const credential = await signInWithEmailAndPassword(auth, email, password);
+    const loadedUser = await loadProfile(credential.user, attempt);
+    if (!loadedUser) throw new Error('La sesión cambió. Volvé a iniciar sesión.');
+    if (!loadedUser.emailVerified) {
+      throw new Error('Verificá tu correo antes de continuar. Revisá tu bandeja de entrada.');
+    }
+    return credential;
+  });
 
   /**
    * Envía el correo de verificación via Cloud Function (patrón enviarCorreoRecuperacion).
@@ -305,61 +320,35 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return isVerified;
   };
 
-  const loginWithGoogle = async (): Promise<void> => {
+  const loginWithGoogle = (): Promise<void> => runInteractive(async (attempt) => {
     try {
-      setLoading(true);
       const provider = new GoogleAuthProvider();
       const result = await signInWithPopup(auth, provider);
-      const { user: firebaseUser } = result;
-      const ref = doc(db, 'usuarios', firebaseUser.uid);
-      const snap = await getDoc(ref);
-
-      if (!snap.exists()) {
-        const profile = {
-          nombre: firebaseUser.displayName || 'Usuario Google',
-          correo: firebaseUser.email,
-          rol: 'usuario' as const,
-          estado: 'activo' as const,
-          moneda: 'COP',
-          tasa: 1,
-          activoHasta: null,
-          createdAt: new Date().toISOString(),
-        };
-        await setDoc(ref, profile);
-        setUser({ ...firebaseUser, ...profile } as FirebaseUserWithData);
-      } else {
-        const userData = snap.data() as Record<string, unknown>;
-        if (userData.estado === 'inactivo') {
-          await signOut(auth);
-          setLoading(false);
-          throw new Error('Tu cuenta está inactiva. Contacta al administrador.');
-        }
-        if (isExpired(userData.activoHasta)) {
-          await signOut(auth);
-          setLoading(false);
-          throw new Error('Tu cuenta ha vencido. Contacta al administrador.');
-        }
-        setUser({ ...firebaseUser, ...userData } as FirebaseUserWithData);
+      if (!await loadProfile(result.user, attempt, true)) {
+        throw new Error('La sesión cambió. Volvé a iniciar sesión.');
       }
-      setLoading(false);
     } catch (error: unknown) {
-      setLoading(false);
       const err = error as { code?: string; message?: string };
       if (err.code === 'auth/account-exists-with-different-credential') {
-        throw new Error('Ya existe una cuenta con este correo electrónico. Iniciá sesión con tu correo y contraseña.');
+        throw Object.assign(new Error('Ya existe una cuenta con este correo electrónico. Iniciá sesión con tu correo y contraseña.'), { code: err.code });
       }
       throw error;
     }
-  };
+  });
 
   const logout = async () => {
-    await signOut(auth);
+    const attempt = ++request.current;
     setUser(null);
+    setLoading(true);
+    try {
+      await signOut(auth);
+    } finally {
+      if (request.current === attempt) await restoreSession(auth.currentUser);
+    }
   };
 
-  const register = async (data: { nombre: string; correo: string; password: string; moneda: string; tasa: number }) => {
-    try {
-      setLoading(true);
+  const register = (data: { nombre: string; correo: string; password: string; moneda: string; tasa: number }) =>
+    runInteractive(async (attempt) => {
       const userCredential = await createUserWithEmailAndPassword(auth, data.correo, data.password);
       const uid = userCredential.user.uid;
 
@@ -377,7 +366,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       };
 
       await setDoc(doc(db, 'usuarios', uid), profile);
-      setUser({ ...userCredential.user, ...profile } as FirebaseUserWithData);
+      if (request.current !== attempt || auth.currentUser !== userCredential.user) {
+        throw new Error('La sesión cambió. Volvé a iniciar sesión.');
+      }
+      setUser(buildUser(userCredential.user, profile));
 
       // Post-write trigger v2 onNuevoUsuario → fire-and-forget (1 reintento, no bloquea)
       fireAndForget('onNuevoUsuario');
@@ -389,13 +381,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         console.error('Error al enviar código OTP de verificación inicial:', err);
       }
 
-      setLoading(false);
       return userCredential;
-    } catch (error) {
-      setLoading(false);
-      throw error;
-    }
-  };
+    });
 
   const reauthenticate = async (password: string): Promise<void> => {
     if (!auth.currentUser?.email) throw new Error("No hay sesión activa");
@@ -450,7 +437,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, login, loginWithGoogle, register, logout, loading, sendVerificationEmail, enviarCodigoOTP, verificarCodigo, refreshUser, updateProfileData, updateUserEmail, updateUserPassword }}>
+    <AuthContext.Provider value={{ user, login, loginWithGoogle, register, logout, loading, profileError, retryProfile, sendVerificationEmail, enviarCodigoOTP, verificarCodigo, refreshUser, updateProfileData, updateUserEmail, updateUserPassword }}>
       {children}
     </AuthContext.Provider>
   );
