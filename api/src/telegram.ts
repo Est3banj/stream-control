@@ -5,6 +5,7 @@
 import admin from 'firebase-admin'; // default import: el namespace `import *` NO expone firestore/apps en ESM (runtime)
 import * as crypto from 'crypto';
 import { APP_URL, TELEGRAM_TOKEN, TELEGRAM_WEBHOOK_SECRET } from './config.js';
+import { fechaCalendarioBogota } from './fechasVencimiento.js';
 import { getDb } from './firebase.js';
 
 interface TelegramMessage {
@@ -414,8 +415,8 @@ export async function enviarNotificacionSuscripcion(
     if (vinculacionesSnapshot.empty) return false;
 
     const estadoVencido = suscripcion.diasRestantes <= 0;
-    const fechaFinDate = suscripcion.fechaFin.toDate();
-    const fechaFinStr = `${fechaFinDate.getDate()}/${fechaFinDate.getMonth() + 1}/${fechaFinDate.getFullYear()}`;
+    const [anio, mes, dia] = fechaCalendarioBogota(suscripcion.fechaFin.toDate()).split('-');
+    const fechaFinStr = `${Number(dia)}/${Number(mes)}/${anio}`;
     const estadoTexto = estadoVencido
       ? `⚠️ <b>VENCIDA</b> hace ${Math.abs(suscripcion.diasRestantes)} día(s)`
       : `📅 Vence en <b>${suscripcion.diasRestantes}</b> día(s)`;

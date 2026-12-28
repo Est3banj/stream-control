@@ -14,21 +14,16 @@ vi.mock('firebase-admin', () => mockFirebaseAdmin());
 import { generarNotificacionesVencimientos } from '../src/crons/vencimientos.js';
 import { limpiarPerfilesVencidos } from '../src/desasignar.js';
 
-const DAY = 24 * 60 * 60 * 1000;
-
-function iso(d: Date): string {
-  return d.toISOString().split('T')[0];
-}
-
-const hoy = new Date();
-hoy.setHours(0, 0, 0, 0);
-const HOY = iso(hoy);
-const AYER = iso(new Date(hoy.getTime() - 1 * DAY));
-const MANANA = iso(new Date(hoy.getTime() + DAY));
-const EN_3 = iso(new Date(hoy.getTime() + 3 * DAY));
-const VENCIDO = iso(new Date(hoy.getTime() - 5 * DAY));
+// Ya cambió el día en UTC, pero todavía es 31 de diciembre en Bogotá.
+const AHORA = new Date('2026-01-01T02:00:00Z');
+const HOY = '2025-12-31';
+const AYER = '2025-12-30';
+const MANANA = '2026-01-01';
+const EN_3 = '2026-01-03';
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(AHORA);
   backend.reset();
   vi.stubEnv('TELEGRAM_TOKEN', undefined);
   vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, text: async () => 'ok', json: async () => ({ ok: true }) })));
@@ -38,6 +33,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe('generarNotificacionesVencimientos', () => {
@@ -78,17 +74,18 @@ describe('generarNotificacionesVencimientos', () => {
       saldoPendiente: 25000,
       propietarioId: 'uid-3',
     });
+    const fechaFin = new TimestampFake(Date.parse('2026-01-03T04:59:59Z'));
     backend.seed('suscripciones', 's-act', {
       estado: 'activa',
       usuarioNombre: 'Esteban',
       planNombre: 'Enterprise',
-      fechaFin: new TimestampFake(hoy.getTime() + 2 * DAY),
+      fechaFin,
     });
     backend.seed('suscripciones', 's-exp', {
       estado: 'activa',
       usuarioNombre: 'Perdido',
       planNombre: 'Basico',
-      fechaFin: new TimestampFake(hoy.getTime() - 1 * DAY),
+      fechaFin: new TimestampFake(Date.parse('2025-12-31T04:59:59Z')),
     });
     backend.seed('cuentas', 'cu-1', {
       proveedor: 'Max',
@@ -126,8 +123,14 @@ describe('generarNotificacionesVencimientos', () => {
       leida: true, entregaTelegram: { estado: 'enviada' },
     });
     expect(backend.getData('notificaciones', `mora_cl-mora_${HOY}`)).toBeDefined();
-    expect(backend.getData('notificaciones', `sub_s-act_${HOY}`)).toBeDefined();
-    expect(backend.getData('notificaciones', `cuenta_cu-1_${HOY}`)).toBeDefined();
+    expect(backend.getData('notificaciones', `sub_s-act_${HOY}`)).toMatchObject({
+      fechaFin, diasRestantes: 2,
+    });
+    expect(backend.getData('notificaciones', `cuenta_cu-1_${HOY}`)).toMatchObject({ diasRestantes: 3 });
+    expect(backend.getData('notificaciones', id)?.diasRestantes).toBe(3);
+    expect(send.mock.calls.some(([, init]) =>
+      JSON.parse(String(init?.body)).text.includes('Fecha de fin:</b> 2/1/2026')
+    )).toBe(true);
     expect(backend.getData('suscripciones', 's-exp')?.estado).toBe('expirada');
     await generarNotificacionesVencimientos();
     expect(send).toHaveBeenCalledTimes(8);

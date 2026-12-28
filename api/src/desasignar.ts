@@ -3,6 +3,7 @@
  */
 import admin from 'firebase-admin';
 import { APIError } from './errors.js';
+import { desplazarFechaCalendario, fechaCalendarioBogota } from './fechasVencimiento.js';
 import { getDb } from './firebase.js';
 
 const db = getDb();
@@ -106,11 +107,11 @@ export async function desasignarPerfil(
 /**
  * Libera perfiles de clientes con fechaVencimiento anterior a hoy menos los días de gracia.
  */
-export async function limpiarPerfilesVencidos(diasGracia: number = 0): Promise<number> {
-  const fechaLimite = new Date();
-  fechaLimite.setHours(0, 0, 0, 0);
-  fechaLimite.setDate(fechaLimite.getDate() - diasGracia);
-  const fechaLimiteStr = fechaLimite.toISOString().split('T')[0];
+export async function limpiarPerfilesVencidos(
+  diasGracia: number = 0,
+  hoy: string = fechaCalendarioBogota(new Date())
+): Promise<number> {
+  const fechaLimiteStr = desplazarFechaCalendario(hoy, -diasGracia);
 
   const vencidosSnapshot = await db.collection('clientes')
     .where('fechaVencimiento', '<', fechaLimiteStr)

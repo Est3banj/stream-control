@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import admin from 'firebase-admin'; // default import: el namespace `import *` NO expone firestore/apps en ESM (runtime)
 import { APP_URL } from '../config.js';
 import { limpiarPerfilesVencidos } from '../desasignar.js';
+import { desplazarFechaCalendario, diasEntreFechasCalendario, fechaCalendarioBogota } from '../fechasVencimiento.js';
 import { getDb } from '../firebase.js';
 import * as telegram from '../telegram.js';
 
@@ -68,18 +69,11 @@ export interface ResultadoVencimientos {
 export async function generarNotificacionesVencimientos(): Promise<ResultadoVencimientos> {
   console.log('🔔 Iniciando generación de notificaciones de vencimientos...');
 
-  const hoy = new Date();
-  hoy.setHours(0, 0, 0, 0);
-
-  // Rango de vencimiento: clientes que vencen en 1 a 3 días
-  const manana = new Date(hoy);
-  manana.setDate(hoy.getDate() + 1);
-  const dentroDe3Dias = new Date(hoy);
-  dentroDe3Dias.setDate(hoy.getDate() + 3);
+  const hoyStr = fechaCalendarioBogota(new Date());
 
   // fechaVencimiento se almacena como string YYYY-MM-DD (orden lexicográfico = cronológico)
-  const mananaStr = manana.toISOString().split('T')[0];
-  const dentroDe3DiasStr = dentroDe3Dias.toISOString().split('T')[0];
+  const mananaStr = desplazarFechaCalendario(hoyStr, 1);
+  const dentroDe3DiasStr = desplazarFechaCalendario(hoyStr, 3);
 
   // ── Query 1: Clientes próximos a vencer ──
   const vencimientoSnapshot = await db
@@ -100,14 +94,9 @@ export async function generarNotificacionesVencimientos(): Promise<ResultadoVenc
     const cliente = clienteDoc.data() as admin.firestore.DocumentData;
 
     if (cliente.fechaVencimiento) {
-      const fechaVencimiento = new Date(cliente.fechaVencimiento);
-      fechaVencimiento.setHours(0, 0, 0, 0);
-
-      const diffTime = fechaVencimiento.getTime() - hoy.getTime();
-      const diasRestantes = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+      const diasRestantes = diasEntreFechasCalendario(hoyStr, cliente.fechaVencimiento);
 
       if (diasRestantes >= 1 && diasRestantes <= 3) {
-        const hoyStr = hoy.toISOString().split('T')[0];
         const notificacionId = `${cliente.propietarioId}_${clienteDoc.id}_${hoyStr}`;
 
         const notificacion = {
@@ -146,7 +135,6 @@ export async function generarNotificacionesVencimientos(): Promise<ResultadoVenc
     const cliente = clienteDoc.data() as admin.firestore.DocumentData;
 
     if (cliente.saldoPendiente > 0) {
-      const hoyStr = hoy.toISOString().split('T')[0];
       const notifId = `mora_${clienteDoc.id}_${hoyStr}`;
       const { enviada } = await registrarYEnviar(notifId, {
         clienteId: clienteDoc.id,
@@ -168,10 +156,7 @@ export async function generarNotificacionesVencimientos(): Promise<ResultadoVenc
   for (const susDoc of suscripcionesSnapshot.docs) {
     const sus = susDoc.data() as admin.firestore.DocumentData;
     const fechaFin = (sus.fechaFin as unknown as { toDate(): Date }).toDate();
-    fechaFin.setHours(0, 0, 0, 0);
-
-    const diffTime = fechaFin.getTime() - hoy.getTime();
-    const diasRestantes = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+    const diasRestantes = diasEntreFechasCalendario(hoyStr, fechaCalendarioBogota(fechaFin));
 
     // ⏰ Si ya venció → marcar como expirada automáticamente
     if (diasRestantes < 0) {
@@ -181,7 +166,6 @@ export async function generarNotificacionesVencimientos(): Promise<ResultadoVenc
     }
 
     if (diasRestantes >= 0 && diasRestantes <= 3) {
-      const hoyStr = hoy.toISOString().split('T')[0];
       const notifId = `sub_${susDoc.id}_${hoyStr}`;
 
       const { creada, enviada } = await registrarYEnviar(notifId, {
@@ -218,12 +202,9 @@ export async function generarNotificacionesVencimientos(): Promise<ResultadoVenc
 
     if (!fechaVencimiento || cuenta.estado === 'expirada') continue;
 
-    const venc = new Date(fechaVencimiento + 'T00:00:00');
-    const diffTime = venc.getTime() - hoy.getTime();
-    const diasRestantes = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+    const diasRestantes = diasEntreFechasCalendario(hoyStr, fechaVencimiento);
 
     if (diasRestantes >= 0 && diasRestantes <= 3) {
-      const hoyStr = hoy.toISOString().split('T')[0];
       const notifId = `cuenta_${cuentaDoc.id}_${hoyStr}`;
 
       const { creada, enviada } = await registrarYEnviar(notifId, {
@@ -253,7 +234,7 @@ export async function generarNotificacionesVencimientos(): Promise<ResultadoVenc
   }
 
   // ── Auto-cleanup: liberar perfiles de clientes vencidos (1 día de gracia / fechaVencimiento < hoy) ──
-  const perfilesLiberados = await limpiarPerfilesVencidos(0);
+  const perfilesLiberados = await limpiarPerfilesVencidos(0, hoyStr);
   if (perfilesLiberados > 0) {
     console.log(`${perfilesLiberados} perfil(es) liberado(s) automáticamente`);
   }
